@@ -133,7 +133,6 @@ function StageInner({
 
   const hasPoster = Boolean(variant.posterUrl) && !posterFailed;
   const hasVideo = Boolean(variant.videoUrl) && allowVideo && !videoFailed;
-  const renderSwitchGen = switchGenRef.current;
 
   return (
     <div
@@ -522,7 +521,7 @@ function StageInner({
           preload="metadata"
           onLoadedMetadata={(e) => {
             const vid = e.currentTarget;
-            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
             applyVideoAudioState(vid);
             const pending = pendingPhaseRef.current;
             if (pending) {
@@ -544,14 +543,14 @@ function StageInner({
           }}
           onSeeked={(e) => {
             const vid = e.currentTarget;
-            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
             pendingPhaseRef.current = null;
             applyVideoAudioState(vid);
             setVideoReady(true);
           }}
           onCanPlay={(e) => {
             const vid = e.currentTarget;
-            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
             if (!pendingPhaseRef.current) {
               applyVideoAudioState(vid);
               setVideoReady(true);
@@ -559,7 +558,7 @@ function StageInner({
           }}
           onError={(e) => {
             const vid = e.currentTarget;
-            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
             pendingPhaseRef.current = null;
             setVideoFailed(true);
           }}

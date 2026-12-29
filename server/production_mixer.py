@@ -910,23 +910,9 @@ def build_and_publish_evergreen(config: RadioConfig, revision: str = "r001-everg
     }
 
 
-def cleanup_old_revisions(
-    config: RadioConfig,
-    protected_refs: set[tuple[str, str]] | None = None,
-    dry_run: bool = True,
-) -> dict[str, Any]:
-    """
-    Safe retention cleanup (dry_run=True by default!).
-    Strictly protects:
-    - All currently published revisions in published_days
-    - All rollback history revisions in published_history
-    - All 'ready' / 'rendering' revisions in day_plans
-    - All '.staging-*' directories
-    - Evergreen emergency revisions
-    - Explicit protected_refs (e.g. active replay leases)
-    """
-    protected = set(protected_refs or set())
-    conn = connect_db(config.db_path)
+def _load_protected_revision_refs(db_path: Path, extra: set[tuple[str, str]] | None = None) -> set[tuple[str, str]]:
+    protected = set(extra or set())
+    conn = connect_db(db_path)
     try:
         for row in conn.execute("SELECT service_date, revision FROM published_days").fetchall():
             protected.add((row["service_date"], row["revision"]))
@@ -938,6 +924,22 @@ def cleanup_old_revisions(
             protected.add((row["service_date"], row["revision"]))
     finally:
         conn.close()
+    return protected
+
+
+def cleanup_old_revisions(
+    config: RadioConfig,
+    protected_refs: set[tuple[str, str]] | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """
+    Safe retention cleanup (dry_run=True by default!).
+    Strictly enumerates ONLY formal YYYY-MM-DD service date directories containing verified revision
+    manifests — automatically excluding demo_sandbox, evergreen, unknown hierarchies, and .staging-*.
+    Re-reads the DB protected set immediately before deletion when dry_run=False.
+    """
+    date_dir_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    protected = _load_protected_revision_refs(config.db_path, protected_refs)
 
     candidates: list[str] = []
     removed: list[str] = []
@@ -945,17 +947,22 @@ def cleanup_old_revisions(
         return {"dryRun": dry_run, "candidates": candidates, "removed": removed}
 
     for day_dir in sorted(config.broadcast_dir.iterdir()):
-        if not day_dir.is_dir() or day_dir.name == "evergreen":
+        if not day_dir.is_dir() or not date_dir_re.match(day_dir.name):
             continue
         for rev_dir in sorted(day_dir.iterdir()):
             if not rev_dir.is_dir() or rev_dir.name.startswith(".staging-"):
+                continue
+            if not (rev_dir / "manifest.json").is_file():
                 continue
             if (day_dir.name, rev_dir.name) in protected:
                 continue
             rel = f"{day_dir.name}/{rev_dir.name}"
             candidates.append(rel)
             if not dry_run:
+                # Re-verify protected set immediately before destructive delete
+                live_protected = _load_protected_revision_refs(config.db_path, protected_refs)
+                if (day_dir.name, rev_dir.name) in live_protected:
+                    continue
                 shutil.rmtree(rev_dir)
                 removed.append(rel)
-
     return {"dryRun": dry_run, "candidates": candidates, "removed": removed}

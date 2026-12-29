@@ -91,6 +91,26 @@ DAYPART_SPEECH_RULES: dict[str, dict[str, Any]] = {
 }
 
 
+class RevisionImmutableError(ValueError):
+    """Raised when attempting to overwrite an existing revision with changed inputs or non-draft status."""
+
+
+def allocate_next_revision(db_path: Path, service_date: str) -> str:
+    """Allocate the next sequential revision identifier (r001 -> r002 -> ...) for a service_date."""
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT revision FROM day_plans WHERE service_date = ?",
+            (service_date,),
+        ).fetchall()
+    max_num = 0
+    for r in rows:
+        rev = str(r["revision"])
+        if rev.startswith("r") and rev[1:].isdigit():
+            max_num = max(max_num, int(rev[1:]))
+    return f"r{max_num + 1:03d}"
+
+
 @dataclass
 class DayPlanResult:
     service_date: str
@@ -518,6 +538,31 @@ def generate_day_plan(
             )
             cursor_samples = target_samples
 
+        existing_plan = conn.execute(
+            "SELECT * FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, revision),
+        ).fetchone()
+        if existing_plan is not None:
+            if existing_plan["input_hash"] == input_hash:
+                summary = json.loads(existing_plan["summary_json"] or "{}")
+                rel_log = json.loads(existing_plan["relaxation_log_json"] or "[]")
+                return DayPlanResult(
+                    service_date=service_date,
+                    revision=revision,
+                    seed=str(existing_plan["seed"]),
+                    total_events=int(summary.get("totalEvents") or 0),
+                    music_events=int(summary.get("musicEvents") or 0),
+                    speech_events=int(summary.get("speechEvents") or 0),
+                    total_duration_samples_48k=int(existing_plan["total_duration_samples_48k"] or 0),
+                    expected_duration_samples_48k=target_samples,
+                    estimated_speech_sec=int(summary.get("estimatedSpeechSec") or 0),
+                    relaxations=rel_log,
+                )
+            raise RevisionImmutableError(
+                f"Revision {service_date}/{revision} already exists (status={existing_plan['status']}) and is immutable; "
+                f"create a new revision instead of overwriting"
+            )
+
         now_iso = datetime.now(timezone.utc).isoformat()
         conn.execute(
             """
@@ -526,14 +571,6 @@ def generate_day_plan(
                 pool_id, speech_budget_sec, total_duration_samples_48k, relaxation_log_json,
                 summary_json, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(service_date, revision) DO UPDATE SET
-                seed=excluded.seed,
-                input_hash=excluded.input_hash,
-                status='draft',
-                total_duration_samples_48k=excluded.total_duration_samples_48k,
-                relaxation_log_json=excluded.relaxation_log_json,
-                summary_json=excluded.summary_json,
-                updated_at=excluded.updated_at
             """,
             (
                 service_date,
@@ -559,10 +596,6 @@ def generate_day_plan(
                 now_iso,
                 now_iso,
             ),
-        )
-        conn.execute(
-            "DELETE FROM plan_events WHERE service_date = ? AND revision = ?",
-            (service_date, revision),
         )
         for ev in events:
             conn.execute(

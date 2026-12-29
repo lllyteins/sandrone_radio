@@ -249,18 +249,41 @@ def build_audition_tape(
         "appliedOverlapMs": overlap_ms,
         "voiceEndSample": v1_2_end,
         "musicStartSample": m1_start,
+        "audioStartSample": m1_start,
+        "foregroundStartSample": v1_2_end,
         "overlapWindowSamples": [m1_start, v1_2_end],
         "riseAfterVoiceMs": 1000,
     })
-    events.append({"id": "aud-l01", "kind": "L", "title": "傍晚归来 · 玻璃余晖", "startMs": (l01_start * 1000) // SAMPLE_RATE_48K, "endMs": (v1_2_end * 1000) // SAMPLE_RATE_48K})
-    events.append({"id": "aud-m01", "kind": "M", "title": "安全前奏测试曲（Felt Piano）", "startMs": (v1_2_end * 1000) // SAMPLE_RATE_48K, "endMs": (m1_end * 1000) // SAMPLE_RATE_48K, "overlapIntroMs": overlap_ms})
+    events.append({
+        "id": "aud-l01",
+        "kind": "L",
+        "title": "傍晚归来 · 玻璃余晖",
+        "startMs": (l01_start * 1000) // SAMPLE_RATE_48K,
+        "foregroundStartMs": (l01_start * 1000) // SAMPLE_RATE_48K,
+        "audioStartMs": (l01_start * 1000) // SAMPLE_RATE_48K,
+        "endMs": (v1_2_end * 1000) // SAMPLE_RATE_48K,
+    })
+    events.append({
+        "id": "aud-m01",
+        "kind": "M",
+        "title": "安全前奏测试曲（Felt Piano）",
+        "startMs": (v1_2_end * 1000) // SAMPLE_RATE_48K,
+        "foregroundStartMs": (v1_2_end * 1000) // SAMPLE_RATE_48K,
+        "audioStartMs": (m1_start * 1000) // SAMPLE_RATE_48K,
+        "endMs": (m1_end * 1000) // SAMPLE_RATE_48K,
+        "overlapIntroMs": overlap_ms,
+    })
 
     # Verify BOTH voice and music signals are simultaneously present in the overlap window!
-    ov_voice_db = _window_rms_db(voice_l, m1_start + int(0.2 * SAMPLE_RATE_48K), v1_2_end - int(0.1 * SAMPLE_RATE_48K))
-    ov_music_db = _window_rms_db(music_l, m1_start + int(0.2 * SAMPLE_RATE_48K), v1_2_end - int(0.1 * SAMPLE_RATE_48K))
+    ov_start_s = m1_start + int(0.2 * SAMPLE_RATE_48K)
+    ov_end_s = v1_2_end - int(0.1 * SAMPLE_RATE_48K)
+    ov_voice_db = _window_rms_db(voice_l, ov_start_s, ov_end_s)
+    ov_music_db = _window_rms_db(music_l, ov_start_s, ov_end_s)
     overlap_checks = [
         {
             "scenario": "natural_speech_over_intro_overlap",
+            "audioStartMs": (m1_start * 1000) // SAMPLE_RATE_48K,
+            "foregroundStartMs": (v1_2_end * 1000) // SAMPLE_RATE_48K,
             "voiceRmsDb": ov_voice_db,
             "musicRmsDb": ov_music_db,
             "bothSignalsDetected": ov_voice_db > -35.0 and ov_music_db > -38.0,
@@ -380,6 +403,45 @@ def build_audition_tape(
     actual_ch = int(stream.get("channels") or 0)
     actual_dur_ms = int(round(float(probed["format"]["duration"]) * 1000))
     lufs, tp = measure_loudness(mix_m4a)
+
+    # Verify dual-band presence directly on the FINAL DECODED AAC overlap window (not only pre-encode stems!)
+    ov_start_sec = ov_start_s / SAMPLE_RATE_48K
+    ov_dur_sec = max(0.5, (ov_end_s - ov_start_s) / SAMPLE_RATE_48K)
+    dec_res = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{ov_start_sec:.3f}", "-t", f"{ov_dur_sec:.3f}",
+            "-i", str(mix_m4a),
+            "-ac", "1", "-ar", str(SAMPLE_RATE_48K), "-f", "s16le", "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    dec_n = len(dec_res.stdout) // 2
+    dec_vals = [v / 32768.0 for v in struct.unpack(f"<{dec_n}h", dec_res.stdout)] if dec_n > 0 else []
+
+    def _goertzel_db(samples: list[float], target_hz: float, sr: int = SAMPLE_RATE_48K) -> float:
+        if not samples:
+            return -90.0
+        n = len(samples)
+        omega = 2.0 * math.pi * target_hz / sr
+        coeff = 2.0 * math.cos(omega)
+        s0 = s1 = s2 = 0.0
+        for x in samples:
+            s0 = x + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+        power = max(1e-12, (s1 * s1 + s2 * s2 - coeff * s1 * s2) / (n * n))
+        return round(10.0 * math.log10(power), 2)
+
+    music_band_db = max(_goertzel_db(dec_vals, 261.63), _goertzel_db(dec_vals, 329.63))
+    voice_band_db = max(_goertzel_db(dec_vals, 420.0), _goertzel_db(dec_vals, 640.0), _goertzel_db(dec_vals, 840.0))
+    dec_rms_db = _window_rms_db(dec_vals, 0, len(dec_vals))
+    overlap_checks[0]["decodedAacRmsDb"] = dec_rms_db
+    overlap_checks[0]["decodedAacMusicBandDb"] = music_band_db
+    overlap_checks[0]["decodedAacVoiceBandDb"] = voice_band_db
+    overlap_checks[0]["decodedAacDualBandDetected"] = dec_rms_db > -30.0 and music_band_db > -65.0 and voice_band_db > -65.0
+
     elapsed = round(time.monotonic() - t0, 3)
 
     cues_json = out_dir / "cues.json"
