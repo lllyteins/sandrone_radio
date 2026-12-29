@@ -1,0 +1,55 @@
+# Multi-stage build for Sandrone Radio CH0713 (tested on Linux x86_64; compatible with arm64 buildx)
+# Stage 1: Build Vite + React + TypeScript frontend
+FROM node:24.15.0-slim AS frontend-builder
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY index.html tsconfig.json vite.config.ts ./
+COPY public ./public
+COPY src ./src
+RUN npm run build
+
+# Stage 2: Python 3.12 + FFmpeg non-root runtime (shared image for web & worker)
+FROM python:3.12-slim AS runtime
+
+ARG UID=1000
+ARG GID=1000
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Shanghai \
+    RADIO_CHANNEL_ID=CH0713 \
+    RADIO_TIMEZONE=Asia/Shanghai \
+    RADIO_MUSIC_DIR=/music \
+    RADIO_STATE_DIR=/state \
+    RADIO_WORK_DIR=/work \
+    RADIO_BROADCAST_DIR=/broadcast \
+    RADIO_EXCHANGE_DIR=/exchange \
+    RADIO_STATIC_DIST_DIR=/app/dist
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg \
+      tzdata \
+      curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g ${GID} radio \
+    && useradd -m -u ${UID} -g ${GID} -s /bin/sh radio
+
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY server ./server
+COPY --from=frontend-builder /app/dist ./dist
+
+RUN mkdir -p /music /state /work /broadcast /exchange \
+    && chown -R ${UID}:${GID} /app /state /work /broadcast /exchange
+
+USER ${UID}:${GID}
+
+EXPOSE 8713
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8713/healthz || exit 1
+
+CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8713"]
