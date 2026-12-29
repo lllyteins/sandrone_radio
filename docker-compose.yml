@@ -1,0 +1,62 @@
+services:
+  radio-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sandrone-radio-web
+    restart: unless-stopped
+    user: "${RADIO_UID:-1000}:${RADIO_GID:-1000}"
+    environment:
+      TZ: "Asia/Shanghai"
+      RADIO_CHANNEL_ID: "CH0713"
+      RADIO_TIMEZONE: "Asia/Shanghai"
+      RADIO_MUSIC_DIR: "/music"
+      RADIO_STATE_DIR: "/state"
+      RADIO_WORK_DIR: "/work"
+      RADIO_BROADCAST_DIR: "/broadcast"
+      RADIO_EXCHANGE_DIR: "/exchange"
+    # Bind to loopback by default; expose via NAS reverse proxy (HTTPS) or home VPN
+    ports:
+      - "${RADIO_BIND_HOST:-127.0.0.1}:${RADIO_PORT:-8713}:8713"
+    volumes:
+      # Local SSD/NVMe volume only (NEVER place SQLite on SMB/NFS)
+      - ${RADIO_HOST_STATE:-./runtime/state}:/state
+      # Broadcast directory mounted read-only for the listener HTTP process
+      - ${RADIO_HOST_BROADCAST:-./runtime/broadcast}:/broadcast:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8713/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  radio-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sandrone-radio-worker
+    restart: unless-stopped
+    user: "${RADIO_UID:-1000}:${RADIO_GID:-1000}"
+    command: ["python", "-m", "server.worker"]
+    environment:
+      TZ: "Asia/Shanghai"
+      RADIO_CHANNEL_ID: "CH0713"
+      RADIO_TIMEZONE: "Asia/Shanghai"
+      RADIO_MUSIC_DIR: "/music"
+      RADIO_STATE_DIR: "/state"
+      RADIO_WORK_DIR: "/work"
+      RADIO_BROADCAST_DIR: "/broadcast"
+      RADIO_EXCHANGE_DIR: "/exchange"
+      # Default provider is offline 'fixture'. Set DEEPSEEK_PROVIDER=deepseek and mount key file to enable live calls.
+      DEEPSEEK_PROVIDER: "${DEEPSEEK_PROVIDER:-fixture}"
+      DEEPSEEK_BASE_URL: "${DEEPSEEK_BASE_URL:-https://api.deepseek.com}"
+      DEEPSEEK_MODEL: "${DEEPSEEK_MODEL:-deepseek-flash}"
+      DEEPSEEK_API_KEY_FILE: "/run/secrets/deepseek_api_key"
+    volumes:
+      # Owner's personal music library is strictly read-only
+      - ${RADIO_HOST_MUSIC:-./runtime/music}:/music:ro
+      - ${RADIO_HOST_STATE:-./runtime/state}:/state
+      - ${RADIO_HOST_WORK:-./runtime/work}:/work
+      - ${RADIO_HOST_BROADCAST:-./runtime/broadcast}:/broadcast
+      - ${RADIO_HOST_EXCHANGE:-./runtime/exchange}:/exchange
+    # No exposed ports on worker; all admin tasks run via `docker compose exec radio-worker python -m server.cli ...`

@@ -10,10 +10,18 @@ from .db import connect_db, init_db
 from .deepseek_editor import generate_scripts_for_day_plan, rewrite_single_line
 from .mixer import build_demo_90s_broadcast
 from .pools import add_all_playable_tracks_to_pool, import_pool_metadata
+from .production_mixer import (
+    build_and_publish_evergreen,
+    cleanup_old_revisions,
+    publish_revision,
+    render_plan_streaming_m4a,
+    rollback_service_date,
+)
 from .scanner import scan_music_library
 from .scheduler import generate_day_plan
 from .synth_test_audio import ensure_demo_source_assets
 from .tts_exchange import export_tts_packages, import_tts_zip
+from .worker import worker_tick
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,6 +65,22 @@ def main(argv: list[str] | None = None) -> int:
     p_mix = sub.add_parser("build-demo-broadcast", help="Mix and publish 90s real-audio test broadcast")
     p_mix.add_argument("--date", default=None, help="Service date YYYY-MM-DD")
     p_mix.add_argument("--rev", default="r001-demo90s", help="Revision identifier")
+
+    p_render = sub.add_parser("render", help="Stream-render a scheduled day_plan into M4A + faststart")
+    p_render.add_argument("--date", required=True)
+    p_render.add_argument("--rev", default="r001")
+    p_render.add_argument("--max-events", type=int, default=None, help="Optional limit for short test renders")
+
+    p_pub = sub.add_parser("publish", help="Atomically publish a verified rendered revision")
+    p_pub.add_argument("--date", required=True)
+    p_pub.add_argument("--rev", default="r001")
+
+    p_rb = sub.add_parser("rollback", help="Roll back a service date to its previous published revision")
+    p_rb.add_argument("--date", required=True)
+
+    sub.add_parser("build-evergreen", help="Build and publish undated emergency evergreen broadcast")
+    sub.add_parser("cleanup", help="Remove unreferenced old broadcast revisions (keeps active & evergreen)")
+    sub.add_parser("worker-once", help="Run a single idempotent daily worker pass")
 
     sub.add_parser("jobs", help="List recent pipeline jobs")
     sub.add_parser("status", help="Show current tracks and published broadcast status")
@@ -179,6 +203,45 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.command == "render":
+        res = render_plan_streaming_m4a(cfg, args.date, args.rev, max_events_limit=args.max_events)
+        print(
+            json.dumps(
+                {
+                    "serviceDate": res.service_date,
+                    "revision": res.revision,
+                    "mediaPath": str(res.media_path),
+                    "durationMs": res.duration_ms,
+                    "renderSeconds": res.render_seconds,
+                    "loudnessLufs": res.loudness_lufs,
+                    "truePeakDbtp": res.true_peak_dbtp,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "publish":
+        print(json.dumps(publish_revision(cfg, args.date, args.rev), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "rollback":
+        print(json.dumps(rollback_service_date(cfg, args.date), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "build-evergreen":
+        print(json.dumps(build_and_publish_evergreen(cfg), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "cleanup":
+        print(json.dumps({"removed": cleanup_old_revisions(cfg)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "worker-once":
+        print(json.dumps(worker_tick(cfg), ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "jobs":

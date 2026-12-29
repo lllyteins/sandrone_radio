@@ -184,7 +184,10 @@ def build_demo_90s_broadcast(
     tz = ZoneInfo(config.timezone)
     now_local = datetime.now(tz)
     svc_date = service_date or now_local.strftime("%Y-%m-%d")
-    day_start_dt = datetime.strptime(svc_date, "%Y-%m-%d").replace(tzinfo=tz)
+    if svc_date == "evergreen":
+        day_start_dt = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        day_start_dt = datetime.strptime(svc_date, "%Y-%m-%d").replace(tzinfo=tz)
     day_start_ms = int(day_start_dt.timestamp() * 1000)
 
     assets = ensure_demo_source_assets(config.music_dir, config.work_dir)

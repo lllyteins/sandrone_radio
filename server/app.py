@@ -34,12 +34,21 @@ def _load_active_published(config: RadioConfig, clock_ms: int) -> dict[str, Any]
             "SELECT * FROM published_days WHERE service_date = ?",
             (today_str,),
         ).fetchone()
-        if not row:
-            # Fallback to latest published broadcast (e.g. evergreen or test revision)
-            row = conn.execute(
-                "SELECT * FROM published_days ORDER BY published_at DESC LIMIT 1"
-            ).fetchone()
-        return dict(row) if row else None
+        if row:
+            return dict(row)
+        # Missing today's broadcast -> switch cleanly to undated evergreen emergency programme
+        evergreen = conn.execute(
+            "SELECT * FROM published_days WHERE service_date = 'evergreen' OR mode = 'evergreen' ORDER BY published_at DESC LIMIT 1"
+        ).fetchone()
+        if evergreen:
+            d = dict(evergreen)
+            d["mode"] = "evergreen"
+            return d
+        # Stage A local test fallback
+        latest = conn.execute(
+            "SELECT * FROM published_days ORDER BY published_at DESC LIMIT 1"
+        ).fetchone()
+        return dict(latest) if latest else None
     finally:
         conn.close()
 
@@ -222,6 +231,45 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
             "windowCursor": current_idx,
         }
         return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/v1/next-day")
+    def get_next_day():
+        """Pre-fetch tomorrow's metadata before midnight without exposing future scripts."""
+        now_ms = clock_fn()
+        tz = ZoneInfo(cfg.timezone)
+        today_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=tz)
+        from datetime import timedelta
+        tomorrow_str = (today_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+        conn = connect_db(cfg.db_path)
+        try:
+            row = conn.execute(
+                "SELECT service_date, revision, mode, day_start_ms, duration_ms, etag FROM published_days WHERE service_date = ?",
+                (tomorrow_str,),
+            ).fetchone()
+            if not row:
+                row = conn.execute(
+                    "SELECT service_date, revision, mode, day_start_ms, duration_ms, etag FROM published_days WHERE service_date = 'evergreen' OR mode = 'evergreen' LIMIT 1"
+                ).fetchone()
+        finally:
+            conn.close()
+
+        if not row:
+            return JSONResponse(
+                content={"ready": False, "serviceDate": tomorrow_str, "mode": "offline"},
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            content={
+                "ready": True,
+                "serviceDate": row["service_date"],
+                "revision": row["revision"],
+                "mode": row["mode"],
+                "dayStartMs": int(row["day_start_ms"]),
+                "durationMs": int(row["duration_ms"]),
+                "mediaUrl": f"/media/{row['service_date']}/{row['revision']}/day.m4a",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/v1/schedule")
     def get_schedule(
