@@ -47,11 +47,13 @@ python scripts/verify_stage_media.py
 
 ## 权威文档导航（每主题唯一入口）
 
-- **产品与边界**：[`docs/PRODUCT.md`](docs/PRODUCT.md)（三条路径、听众状态与技术栈边界）
-- **系统架构与决策**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（数据流、SQLite 关系模型、状态机、ADR）
+- **总设计入口与维护约定**：[`docs/design/README.md`](docs/design/README.md)
+- **NAS 开工与逐关验收单（`N-01`–`N-08`）**：[`docs/design/NAS-START.md`](docs/design/NAS-START.md)
+- **产品设计与体验边界（`P-01`–`P-07`）**：[`docs/PRODUCT.md`](docs/PRODUCT.md)
+- **工程契约、SQLite 与状态机（`E-01`–`E-10`）**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - **曲库与主人工作流**：[`docs/LIBRARY.md`](docs/LIBRARY.md)（只读快照、标签/LRC/NCM 匹配、五维状态、随手加 20 首歌流程）
 - **节目风格与编剧合同**：[`docs/EDITORIAL.md`](docs/EDITORIAL.md)（七时段、System Prompt、事实作用域绑定与反模板约束）
-- **里程碑与需求追踪**：[`docs/ROADMAP.md`](docs/ROADMAP.md)（`M0`–`M4` 稳定 ID、状态与下一步）
+- **里程碑与需求追踪**：[`docs/ROADMAP.md`](docs/ROADMAP.md)（`M0`–`M4` 稳定 ID、缺口与下一步）
 - **专项操作与验收手册**：
   - [NAS 部署与日常运维手册](docs/OPERATIONS.md)
   - [网易云 CLI 只读适配说明](docs/NCM.md)

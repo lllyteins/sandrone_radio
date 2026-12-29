@@ -1,5 +1,7 @@
 # Colab 离线批量 TTS 与 Google Drive 交接手册（COLAB）
 
+[设计入口](design/README.md) · [工程契约 (E-06)](ARCHITECTURE.md#e-06--tts云端交换与本地审批) · [NAS 验收 (N-04)](design/NAS-START.md#n-04--编排审稿试音和资源释放) · [测试矩阵](TEST_MATRIX.md)
+
 > **状态标注**：
 > - 【已写原型，离线测试 8/8 通过】[`tools/tts/tts_batch.py`](../tools/tts/tts_batch.py)、[`tools/tts/run_colab.py`](../tools/tts/run_colab.py)、[`tools/tts/drive_put.py`](../tools/tts/drive_put.py)、[`tools/tts/nas_batch.py`](../tools/tts/nas_batch.py)、[`tools/tts/test_pipeline.py`](../tools/tts/test_pipeline.py)。
 > - 【仅限预览测试音色】当前脚本固定使用 Qwen 官方预置日语合成参考 `Ono_Anna`（`SHA256: cb0d3243da20d449b0f56162d16d483913243049c94502b92da9346fcf641451`），所有回包强制 `publishable=false`，**不可仅修改布尔值上线生产**。

@@ -1,9 +1,11 @@
 # NAS 首次启动与日常运维手册（OPERATIONS）
 
+[设计入口](design/README.md) · [NAS 逐关开工单](design/NAS-START.md) · [工程契约](ARCHITECTURE.md) · [曲库规范](LIBRARY.md) · [测试矩阵](TEST_MATRIX.md)
+
 > **状态标注**：
-> - 【现在能用】Docker Compose 编排、扫描、曲池预览/导入、24h 排程、fixture 编剧、TTS 离线导出/导入、48k 混音、严格质检发布、回滚、安全 dry-run 清理、Range 接口。
-> - 【需要主人资源】授权本地音乐文件（`/music:ro`）、私有台标/房间底噪（`/assets:ro`）、可选 DeepSeek API Key、获准的正式角色音色。
-> - 【待目标真机实测】目标 NAS（x86_64 / arm64）24 小时全天连续编码耗时、RSS 峰值、磁盘水位与反代 Range 吞吐。
+> - 【现在能用】Docker Compose 编排、扫描、曲池预览/导入、24h 排程、fixture 编剧、TTS 离线导出/导入、48k 试听交叠混音、严格质检发布、回滚、安全 dry-run 清理、Range 接口。
+> - 【需要主人资源】授权本地音乐文件（`/music:ro`）、私有台标/房间底噪（`/assets:ro`，当前 Compose 未预配通用 `/assets` 卷）、可选 DeepSeek API Key、获准的正式角色音色。
+> - 【待目标真机实测】按 [`docs/design/NAS-START.md`](design/NAS-START.md) `N-02`–`N-08` 逐关验收目标 NAS（x86_64 / arm64）24 小时编码耗时、RSS 峰值、磁盘水位、备份恢复与反代 Range 吞吐。
 
 ---
 
@@ -18,7 +20,7 @@ SQLite WAL 与作业状态**必须放在 NAS 本地 SSD**（禁止放在 SMB/NFS
 - `RADIO_HOST_WORK=/volume1/radio/work` → `/work`（临时文件与 10 分钟样带）
 - `RADIO_HOST_BROADCAST=/volume1/radio/broadcast` → `/broadcast`（不可变已发布版本，`radio-web` 只读挂载）
 - `RADIO_HOST_EXCHANGE=/volume1/radio/exchange` → `/exchange`（TTS 任务包、回包收据与隔离区）
-- 规划私有素材目录 `/assets:ro`：台标（如 `wood`）、可循环无口播房间底噪、获准常青片等；**无资产时预检会明确阻断报错，切勿拿背景视频混合声重复铺底**。
+- 规划私有素材目录 `/assets:ro`：台标（如 `wood`）、可循环无口播房间底噪、获准常青片等；**当前 `docker-compose.yml` 尚未预配 `/assets` 卷，无资产时预检会明确阻断报错，切勿拿背景视频混合声重复铺底**。
 
 所有音源、临时缓存、OAuth 凭证、账号、私钥、原始台本与成片均**不入 Git、不进 Docker 构建上下文**（见 `.gitignore` 与 `.dockerignore`）。
 
@@ -37,6 +39,7 @@ SQLite WAL 与作业状态**必须放在 NAS 本地 SSD**（禁止放在 SMB/NFS
 ## 3. 冷启验证（零密钥安全默认）
 
 1. 复制 `.env.example` 为 `.env` 并填写真实路径（默认 `DEEPSEEK_PROVIDER=fixture`、`RADIO_BIND_HOST=127.0.0.1`、`RADIO_PORT=8713`）。
+   > **Compose 透传说明（对照 `b3c1bb1`）**：`.env.example` 中列出的 `RADIO_WORKER_POOL_ID` 与 `RADIO_WORKER_INTERVAL_SEC` 当前**尚未**透传到 `docker-compose.yml` 的 `radio-worker.environment`；上线启用常驻 worker 前须在 Compose 中显式传入并在容器内核对这两项。
 2. 如需启用真实 DeepSeek，仅向 `radio-worker` 以只读方式挂载 `./secrets/deepseek_api_key:/run/secrets/deepseek_api_key:ro`（对 `radio-web` 不可见），并将 `DEEPSEEK_PROVIDER=deepseek`。
 3. 校验并冷启 Web 服务：
    ```bash
@@ -54,40 +57,45 @@ SQLite WAL 与作业状态**必须放在 NAS 本地 SSD**（禁止放在 SMB/NFS
 
 ## 4. 曲库扫描与精选池导入
 
+新曲库快照工作流（`library-scan` / `library-summary` / `matches-review --recording-id` / `library-approve` / `pool-capacity`）见 [`docs/LIBRARY.md`](LIBRARY.md) 与 [`docs/design/NAS-START.md`](design/NAS-START.md#n-03--少量录音验证入库与加歌)。可选 CSV 曲池偏好导入命令如下：
+
 ```bash
-# 1. 扫描只读曲库
-docker compose run --rm --no-deps radio-worker python -m server.cli scan
+# 1. 快照扫描只读曲库
+docker compose run --rm --no-deps radio-worker python -m server.cli library-scan --music-dir /music --root-id default
 
 # 2. 先只读预览元数据导入（核对 matched > 0、unmatched_paths、row_errors）
 docker compose run --rm --no-deps radio-worker python -m server.cli import-pool \
   --pool default --file /exchange/pool_meta.csv
 
-# 3. 确认无误后再应用
+# 3. 确认无误后再应用（导入偏好不得绕过录音审批）
 docker compose run --rm --no-deps radio-worker python -m server.cli import-pool \
   --pool default --file /exchange/pool_meta.csv --apply
 ```
 
 - **从零准备 `/exchange/pool_meta.csv`**：
-  1. 先运行 `scan` 生成曲库记录，所有 `rel_path` 必须与 `/music` 下的相对路径完全一致（区分大小写，禁止前导 `/` 或 `..`）。
-  2. 脱敏样例（表头见 `docs/sample_pool_metadata.csv`）：
+  1. 先运行扫描生成曲库记录，所有 `rel_path` 必须与 `/music` 下的相对路径完全一致（区分大小写，禁止前导 `/` 或 `..`）。
+  2. 脱敏样例（表头与格式以 [`docs/sample_pool_metadata.csv`](sample_pool_metadata.csv) 为准；`allowed_dayparts` 格内用逗号分隔且整格加双引号，`energy` 为 `0`–`1` 浮点数）：
      ```csv
      rel_path,weight,banned,favorite,allowed_dayparts,holiday_tags,mood,is_vocal,energy,bpm,source_work,intro_safe_ms
-     classical/satie_gymnopedie_1.flac,1.2,0,1,evening;night;late_night,,calm,0,2,72,Gymnopedies,3500
-     piano/vocal_ballad_01.flac,1.0,0,0,afternoon;evening,,warm,1,3,84,Original,0
+     classical/satie_gymnopedie_1.flac,1.2,false,true,"evening,night,late_night","",calm,false,0.35,72,"Gymnopedies",3500
+     piano/vocal_ballad_01.flac,1.0,false,false,"afternoon,evening","",warm,true,0.65,84,"Original",0
      ```
-  3. 关键字段约束：`allowed_dayparts` 仅接受 7 档合法值（`dawn/morning/noon/afternoon/evening/night/late_night`，拼错会按行报错拒绝而不放宽）；人声曲目（`is_vocal=1`）或未实测前奏的曲目务必将 `intro_safe_ms` 设为 `0`；同一路径若替换成不同内容的录音，重扫会自动退役旧记录并要求对新录音重新审核。
-- `worker` 默认读取 `RADIO_WORKER_POOL_ID`（默认 `default`）且**绝不自动扩充人工精选池**（`auto_expand_pool=False`）。
+  3. 关键字段约束：`allowed_dayparts` 仅接受 7 档合法值（`dawn/morning/noon/afternoon/evening/night/late_night`，拼错会按行报错拒绝而不放宽）；人声曲目（`is_vocal=true`）或未实测前奏的曲目务必将 `intro_safe_ms` 设为 `0`；同一路径若替换成不同内容的录音，重扫会自动退役旧记录并要求对新录音重新审核。
+- `worker` **绝不自动扩充人工精选池**（`auto_expand_pool=False`）。
 - **切勿在生产库运行 `init-demo` 或 `build-demo-broadcast`**（这两个命令已强制隔离至 `demo_sandbox/`，不会修改生产库，也不可作为生产开播手段）。
 
 ---
 
 ## 5. 每日生产流程与自动调度
 
-按服务日 `<D>`（如 `2026-12-30`）与修订号 `<R>`（如 `r001`）：
+按服务日 `<D>`（如 `2026-12-30`）与修订号 `<R>`（如 `r001`）。**注意**：`pool-capacity` 是只读容量预检；`plan` 会实际写入冻结日版，**不是 dry-run**。
 
 ```bash
-# 1. 排程 → 写稿 → 导出 TTS 包（以预览或生产用途明确区分）
-docker compose run --rm --no-deps radio-worker python -m server.cli plan --date <D> --rev <R> --pool default --budget-sec 2400
+# 0. 先做只读容量预检
+docker compose run --rm --no-deps radio-worker python -m server.cli pool-capacity --pool default --budget-sec 2400
+
+# 1. 排程（严格容量检查）→ 写稿 → 导出 TTS 包（以预览或生产用途明确区分）
+docker compose run --rm --no-deps radio-worker python -m server.cli plan --date <D> --rev <R> --pool default --strict-capacity --budget-sec 2400
 docker compose run --rm --no-deps radio-worker python -m server.cli script --date <D> --rev <R>
 docker compose run --rm --no-deps radio-worker python -m server.cli export-tts --date <D> --rev <R> --voice-version <V> --reference-id <REF_SHA> --purpose production
 
@@ -101,7 +109,7 @@ docker compose run --rm --no-deps radio-worker python -m server.cli publish --da
 
 > 同日同一 `revision` 一旦创建即不可变：输入未变时重跑 `plan` 返回只读原计划；曲池或预算变更时必须分配新修订号（如 `r002`），绝不覆盖或级联删除旧版本的已录台词。
 
-确认首次闭环无误后，再启动常驻调度器：
+确认首次闭环与 [`docs/design/NAS-START.md`](design/NAS-START.md) `N-02`–`N-08` 逐关验收无误后，再启动常驻调度器：
 ```bash
 docker compose --env-file .env up -d radio-worker
 docker compose exec radio-worker python -m server.cli jobs

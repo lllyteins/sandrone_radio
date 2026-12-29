@@ -1,77 +1,155 @@
-# 第七频段 · 系统架构与决策记录（ARCHITECTURE）
+# 工程设计｜从本地录音到可回放的服务日（ARCHITECTURE）
 
-> **文档状态**：权威入口（CH0713-DELIVERY-09 起长期维护）。
+[设计入口](design/README.md) · [产品行为](PRODUCT.md) · [曲库规范](LIBRARY.md) · [编剧合同](EDITORIAL.md) · [里程碑路线图](ROADMAP.md) · [设备开工](design/NAS-START.md)
 
-## 1. 端到端数据流
+> **文档状态**：权威工程架构与契约入口（CH0713-DELIVERY-10 合并定稿，完整保留 `E-01`–`E-10`）。
 
-```text
-[/music:ro 本地音频 + 同名 LRC + 边车]
-        │  只读发现 + 内容哈希 + 48kHz 解码/响度分析
-        ▼
-[scan_runs → library_snapshots → source_files → recording_versions]
-        │  可选离线/只读 NCM 匹配 + 人工审核 + 曲池快照
-        ▼
-[external_matches / fact_records / owner_overrides / pools]
-        │  08:00 容量预检 + 七时段确定性选曲（防覆盖不可变 revision）
-        ▼
-[day_plans → plan_events + event_music_links]
-        │  09:00 事实作用域绑定 + 分批编剧（DeepSeek / fixture）
-        ▼
-[plan_lines + line_fact_refs]
-        │  TTS 导出包 → 离线/远程批量合成 → NAS 校验与独立批准
-        ▼
-[voice_takes (preview / production 物理与逻辑双隔离)]
-        │  20:00 统一 48kHz 采样时间线编译 + 分块流式混音 + 解码 QC
-        ▼
-[broadcast/<YYYY-MM-DD>/<rev>/ (mix.m4a + manifest.json + cues.json)]
-        │  22:00 独立预检 + 原子切换 published_days（次日 00:00 生效）
-        ▼
-[FastAPI 只读 Range 服务 → React 校时播放器（live / replay / offline）]
+代码对照 `b3c1bb1`。下文“现有”指该版本可定位的入口；“目标”是必须由测试和验收证明的行为，不是运行成绩。数据库用 `snake_case`，交换 JSON 用 `camelCase`。展示文案不是标识符。
+
+## E-01 · 架构决定与责任边界
+
+- **ADR-01：本地音源。** 主人提供获准使用的文件。网易云 CLI 只补目录元信息，不负责下载、直播和判断本地文件的使用许可。断网仍能从本地事实策划。模型不能新增曲库外歌曲、授予播放资格或发布。
+- **ADR-02：以采样位置为准。** 音频、字幕、点击落点、节目单共享编译结果；UI 切卡和实际第一拍是两个时间。不同分辨率的视频、模型生成时间和客户端墙钟都不能成为播出时钟。
+- **ADR-03：制播分离。** `radio-worker` 制作下一日并校验，`radio-web` 只向听众投影已发布版本。采用每日 AAC/M4A + HTTP Range，代价是重编一个节目也要重新输出整带，收益是低播放成本、整带质检和可回听。仅当硬件基准证明无法按时完成时，才评估分段渲染/HLS；先复用相同时间线。
+- **ADR-04：一台生产机，一个逻辑写入者。** SQLite WAL、单实例 worker、磁盘存媒体，Web 读已发布状态，不引入服务器数据库、Redis 或向量服务。若以后多个节点同时写入才重评。测试、预览、正式、常青隔离；正式审批在主人控制端完成。
+
+代码入口：[`server/library.py`](../server/library.py)（快照及事实）、[`server/scanner.py`](../server/scanner.py)（旧曲目索引）、[`server/pools.py`](../server/pools.py)（曲池）、[`server/scheduler.py`](../server/scheduler.py)（排期）、[`server/deepseek_editor.py`](../server/deepseek_editor.py)（编剧）、[`server/tts_exchange.py`](../server/tts_exchange.py) 和 [`tools/tts/`](../tools/tts/)（语音交换）、[`server/production_mixer.py`](../server/production_mixer.py) 和 [`server/overlap_mixer.py`](../server/overlap_mixer.py)（音频）、[`server/jobs.py`](../server/jobs.py) 与 [`server/worker.py`](../server/worker.py)（生产协调）、[`server/app.py`](../server/app.py) 与 [`src/LiveRadioApp.tsx`](../src/LiveRadioApp.tsx)（制成品服务）。保留这些职责，不额外拆微服务。
+
+## E-02 · SQLite 关系、生命周期与迁移
+
+`server/config.py` 取 `state_dir/radio.sqlite3`。容器内为 `/state/radio.sqlite3`。同一台主机的持久本地卷保存 DB、WAL 和 SHM，不在 SMB/NFS 上打开活库。连接统一启用外键、WAL 和 busy timeout。波形、封面缓存、录音、母带、临时包留在文件系统，数据库留可定位的相对路径、版本、hash、事实及审批。秘钥不进表。
+
+### 2.1 从音乐到台词
+
+1. `scan_runs` 记录一轮发现；`library_snapshots` 表示完整有效的库视图。`source_files` 是文件位置，按根和相对路径寻址；`recording_versions` 是录音内容、分析及审核。多个位置可指向同一版本，路径相同也可能先后对应不同版本。`work_key` 表示作品，不可把同名不同作品强行合并；现场版、剪辑版、原版需区分。保留与现有 `tracks` 的映射，避免同时维护两套资格真相。
+2. `external_matches` 留平台候选、证据及人工裁决；`owner_overrides` 与原证据分离；`fact_records` 存作用域、对象 ID、字段、值、来源、版本、置信度、审核与有效期。专辑背景不推导单曲剧情，艺人相同不共享乐器名单。`calendar_facts` 带日期、时区、地区与剧透级别。修正时生成新事实版本，旧稿仍可解释。
+3. `pools` / `pool_members` 存选择偏好、禁用、时段、节日、权重和前奏限制。选中某池不等于已批准具体录音。目标：明确记录用途、授权截止、批准者和撤销动作；撤销触发待播检查，紧急撤播切备用或离线，不改写已发布的文件。
+4. `day_plans` 按 `(service_date, revision)` 标识日版，服务日按 Asia/Shanghai。冻结曲库、曲池、策略、事实、种子、历史窗口和输入摘要。`plan_events` 按 seq 排列：M 音乐、L 口播、P 专题、B 包装与底声。M 必须冻结本次录音版本、显示信息、审批版本、内容摘要与冷却键，不能在回听昨天时 JOIN 今天的同路径文件来猜曲名。
+5. `event_music_links(speech_event_id,music_event_id,role,position)` 连接同一日版的两端，角色为 `previous`、`next`、`topic`。一个口播可回报 A 并介绍 B；日常闲聊可无音乐证据，闭麦连播可无口播。`plan_lines` 存显示稿、朗读稿、脚本摘要、语音引用和最终时码。`line_fact_refs(line_id,fact_version_id,target_music_event_id,scope_kind)` 关联本句真正用到的事实，非音乐证据以范围区分，不能把整组事实复制给每句。
+6. `voice_takes` 对应可复用语音。`jobs` 是处理账本，`published_days` 是当前发布选择，`published_history` 是历史选择，`play_history` 是按电台实际播出时钟补记的音乐历史。预发布明天的计划不是今天已经播过；收听人数更不能改变冷却记录。
+
+**例**：`M10=A → L11 → M12=B`。L11 第一句回报 A，第二句介绍 B，分别引用 `A.f3`、`B.f9`。次日 B 是新播出事件，不继承昨天的串词。把 M12 改成 C：重验 L11、后续回报 B 的事件、依赖这些台词的故事和时码；第一句若语境、文本与音色完全不变，可复用已批语音。从录音可查出现日期、版本、相关文案，从句子可反查具体事件和事实来源。`library-inspect` 是两种查询入口。
+
+### 2.2 数据完整性
+
+目标约束：根与相对路径唯一；同一录音每个来源最多一个确认绑定；日版内 seq 唯一；关联两端类型和日版一致；播出引用不可被改名或重排级联清除。索引覆盖录音关联、反向引用、日版按序读取、活跃任务与时间窗。旧数据缺少证据标 `legacy_unknown`，不能补造审批。
+
+升级先在线备份，迁移由一个持锁入口执行，按 schema 版本增量建表、回填可证映射、检查外键与完整性、切读。二次执行不变；新库版本高于程序支持范围则停止写入。扫描、FFmpeg、模型调用不占长写事务。先在同一文件系统写临时产物并核验，原子改名后用短事务记引用。DB 和磁盘没有共同的原子提交，重启按 runId、清单与指针对账，目录存在不能判为任务成功。
+
+## E-03 · 从加歌到可选曲
+
+**已提供**：`library-scan`、`library-summary`、`library-enrich --from-fixture`、`matches-review`、`library-approve`、`library-inspect`、`m1-demo`（详见 [`docs/LIBRARY.md`](LIBRARY.md)）。这是离线入口；`worker.py` 在对照版本仍调用旧式 `scan_music_library`。目标是让自动任务消费与主人确认一致的快照和曲池，不能因另一次旧式扫描覆盖决定。
+
+1. 手动立即、启动恢复、排期前复核、低峰完整对账与轻量增量（建议 15 分钟）。worker 轮询周期不是曲库扫描周期。目录事件只做加速，同一根互斥，重复请求合并。确认来源标识与遍历完整性；未挂载、空根、权限缺失或数量异常骤降阻止切换，保留上次完整视图。首次空根为待准备。上次快照能解释历史，不代表离线磁盘可用于新渲染。
+2. MP3、FLAC、WAV、M4A、OGG 以可解码音轨为准，内嵌图不算音乐。跳过临时文件和越出根目录的引用。至少两次 size/mtime 稳定后读，分析前后复核；变化中延期。轻量筛选后按内容 hash 复核，周期及发布前再核。损坏件明确报错但不否决整个完整遍历。音频、LRC、人工 JSON 和封面分别留指纹，边车更新不重测整库响度。
+3. 同内容移动沿用身份与校对，完全副本不增加冷却额度；同路径 A→B 退役 A 的位置，B 重新审批，A→B→A 也不串审批。不同编码是否同一录音先作为候选，不自动抹平。原件只读。技术字段取实际解码样本、原格式、声道、采样率、码率、综合 LUFS、LRA、真峰值、低电平区及分析器版本。估算的 BPM、情绪、乐器、人声位置必须可为空。
+4. 标准标签优先于文件名猜测，保留双语标题、带文字的 disc 及 Live/Remix 等版本词。LRC 兼容 BOM、普通时间戳、逐行 JSON 署名与混排；署名时间不是首次演唱。即使标成“纯音乐”，有合唱/人声署名也不得自动压前奏。无 LRC 或未匹配平台都允许只用本地事实。
+5. 网易云只读桥独立启用，先用脱敏 fixture（接口细则见 [`docs/NCM.md`](NCM.md)）。歌单曲目 `data` 是数组，搜索 `data.records`；歌曲和专辑 `id` 用于对应详情查询，`originalId` 另存，统一按字符串。可补署名、发行日和简介。仅传获准的搜索词和 ID，不发送音频、路径及私人备注。校验业务码、分页、重复页和同步前后的变化，非 JSON/中断保留上次完整快照；授权或额度不足暂停。`visible=false` 只说明该渠道情况，未落地的歌只有元信息。
+6. 匹配依次用主人锁定、可靠 ID/ISRC 与版本复核、标题艺人专辑时长联合证据。建议自动关联要求版本不冲突、艺人曲名一致、专辑或可信 ID 印证、时差不超过 2 秒且无竞争者。多义待人工选择，锁定与拒绝都可撤销。实际长度永远取本地。机器匹配不等于授权。
+7. 分开表示 `local_availability`、`match_state`、`owner_approval`、`analysis_state`、`playout_eligibility` 与原因。普通目录默认候选，受信目录的自动批准必须显式限定池、根、用途以及未见过的新录音；同路径替换不套用旧审批。目标：批量批准绑定预览快照，不在预览后悄悄加入刚到的文件。输出总文件、唯一录音、合格秒数、冲突、坏件、缺口与下一步。
+
+## E-04 · 选曲大纲、容量和变更传播
+
+服务日起止按 `ZoneInfo` 计算两个当地午夜，使用 64 位整数和左闭右开 `[start,end)`。48 kHz 的“样本位置”指每声道采样帧，不乘声道数。上海普通日 86,400 × 48,000 = 4,147,200,000，前端禁止用位运算截成 32 位。只在 API 边界换算毫秒。
+
+`pool-capacity` 估算去重可用秒数、缺口和七时段覆盖，`plan --strict-capacity` 显式启用严格预检。对照版本每时段低于一小时列受限，不能证明整个时段都能排满。例：一天预算 2,400 秒口播，唯一音乐 10,800 秒，初算缺口 84,000 − 10,800 = 73,200 秒。真正需要的音乐长度还要加回交叠时间、扣除独占包装，并按实长复核。自动排期必须和手动一样检查准入，实排不可行则先阻断付费步骤。
+
+输入为排序稳定的可用池、昨日已播与已发布待播尾段、七时段、节日和偏好。默认冷却目标同录音 24h、同作品 8h、同艺人 45min。分数考虑喜好、低重复、能量连续与新鲜度；单一制作团队优先换专辑/作曲与编制。无解先用获准备用池、再按策略放宽艺人/作品；重复同一录音须主人显式允许且有界。禁播、用途、时段与损坏限制永远不放宽。记录每次选择及放宽原因。尾部有限回溯调换末曲和批准过的短桥段，不能靠截曲或数分钟静音凑足。
+
+先排 M、L/P 预算和 B 锚点，再生成稿与实声，最后重算。`(日期,版本)` 不覆盖，输入相同只读重入。冻结后加歌默认进入下个可变服务日。显式 `preview_r002_impact` 是预估入口，不是发布。另建 `r002` 前报告受影响邻曲、事实、跨段记忆、台词、语音、费用和截止时间。只复用不变的审批与音频，整版仍重算时间、重混并重新校验；新版本不合格维持旧选择。
+
+## E-05 · 编剧合同与一个必须先对齐的接口
+
+程序先决定章节、实际曲序和可开麦位置。模型仅在授权 slot 内填词，默认 `fixture`。每批同一时段、在一小时窗口内，建议最多 6 条。每条输入包括服务日与本地时刻、容差、问候/精确报时许可、活动和地点、音乐邻居、冻结事实与听点、安全前奏、目标秒数、字数行数、近期意象/开场、未回收故事。事实按时效、角色范围、目标录音及可信作品/专辑关联筛选，顶层和重试同样裁剪。运行时提示源为 [`server/prompts/system_v3.txt`](../server/prompts/system_v3.txt)，写作规范见 [`docs/EDITORIAL.md`](EDITORIAL.md)。
+
+**对照版本的集成缺口**：提示词要求 `transition`、逐句 `factIds/pauseAfterMs` 等，但 `deepseek_editor.py` 的 `ALLOWED_SLOT_KEYS`、`ALLOWED_LINE_KEYS` 仍是原结构，批次解析又要求根含 `slots`。不能据 fixture 通过判断真实模型合同一致。把提示、类型、fixture、重试、解析器和落库统一版本化。以下为建议的 v3 批次契约，用离线手写响应验收，不是现成可提交的旧格式：
+
+```json
+{
+  "slots": [{
+    "slotId": "L11",
+    "decision": "speak",
+    "transition": "preannounce",
+    "teaser": "名单里的意外",
+    "lines": [{
+      "displayText": "名单里还有一支哨笛。这个我倒想听听。",
+      "ttsText": "名单里还有一支哨笛。这个我倒想听听。",
+      "factIds": ["B.f9"],
+      "pauseAfterMs": 320
+    }],
+    "requestedOverlapMs": 0,
+    "storyThread": null,
+    "memoryDelta": []
+  }]
+}
 ```
 
-## 2. 数据库持久化原则（SQLite 本地持久卷）
+每个 slot 必须恰好一次。`speak` 有非空行；`music_only` 必须 `lines=[]`、无配音、无虚占时间。转场建议：前报、压前奏、回报、承前启后、不报曲、台标重置或闭麦。校验句级事实 ID 属于本 slot 并能解析到目标事件，跨曲混用拒绝；无事实的原创日常可空。事实存在不能代替语义检查。显示稿保留曲名，朗读稿用可校对的多语发音表，不读舞台指令。若导播实际不能压前奏，包含“已经响起”的稿子要返修。
 
-- 唯一主库位于 `config.db_path`（默认 `/state/radio.sqlite3`），启用 `PRAGMA journal_mode=WAL`、`PRAGMA foreign_keys=ON`、`PRAGMA busy_timeout=5000`。
-- **绝不把活库放在 SMB/NFS 网络共享盘**；音频母带、封面缓存与大文件不塞进 SQLite，库内仅存索引、关系、审批、稿件、任务、历史与不可变文件引用。
-- 禁止在长事务内等待磁盘扫描、FFmpeg 解码或 HTTP 请求。
-- 升级通过 `schema_version` 与幂等迁移脚本（`_ensure_column` + 建表）完成，备份采用 SQLite online backup + 同版本资产清单。
+失败仅重试坏 slot；超长拆批；持久保存每批输入摘要、模型、提示词版本、用量、拒绝原因和批准输出。费用和重试有硬上限，付费状态不明先对账。跨段回收仅依赖已播历史或本版已保留的更早事件；删除开题后沿依赖图重新检查。参考站分析只输入审核过的统计和抽象规律。
 
-### 关键关系模型（M1 新增并向后兼容旧表）
+现有落库逻辑在 `l_idx == 1` 时写 slot 引用。这不是逐句证据。加双行测试：第一句为无事实闲聊，第二句才说到 B 的哨笛；第一句应有零条引用，第二句反查仅得 `B.f9`。旧协议缺精确归属时标为 slot 级，不能假称第一句引用了全部事实。
 
-1. **曲库四层分离**：
-   - `scan_runs` / `library_snapshots`：扫描暂存与活动快照指针，避免空挂载/中断污染活动库。
-   - `source_files`：`(root_id, rel_path, size_bytes, mtime_ns, file_sha, availability, recording_version_id)`。
-   - `recording_versions`：不可变内容版本 `(id, content_sha, work_key, duration_samples_48k, sample_rate, channels, loudness_lufs, true_peak_dbtp, lra_lu, source_tags_json, lrc_sha, lrc_credits_json, analysis_version, analysis_state, owner_approval, intro_safe_ms, first_vocal_ms, first_vocal_confirmed, playout_eligibility, reason_codes_json)`。
-   - `external_matches` / `fact_records` / `owner_overrides`：外部匹配候选与人工锁定、带作用域与证据编号的不可变事实卡、独立于原始证据的人工修订。
-2. **节目与事实溯源链**：
-   - `day_plans` 冻结 `library_snapshot_id`、`pool_snapshot_id`、`facts_version`、`policy_version`；同 `(service_date, revision)` 禁止破坏性覆盖，输入变化须分配新 revision（如 `r002`）。
-   - `event_music_links(speech_event_id, music_event_id, role, position)`：严格关联同日版口播与曲目（`previous` / `next` / `topic`），支持一麦多曲、同曲早晚不同串词、纯闲聊、无口播连曲。
-   - `line_fact_refs(line_id, fact_version_id, target_music_event_id, scope_kind)`：每句台词指向不可变事实版本与具体证据，不靠歌名相似度猜关系。
+## E-06 · TTS、云端交换与本地审批
 
-## 3. 日版状态机与故障恢复
+任务身份是 `serviceDate/revision/runId/packId`。一天一次逻辑合成，分包恢复；每包上限 100 行不是 GPU 微批大小。缓存键覆盖规范化朗读文本、发音表、声线配置、参考录音摘要、模型/推理设置与 seed、用途。缓存与日版关联分开；同一素材跨日可复用，换参考或用途不能命中。没有待录句、不需要语音或全缓存命中时直接执行完整性检查，不开 GPU。
 
-```text
-draft ──(script)──▶ scripted ──(tts export/import)──▶ preview_voiced / voiced
-                                                           │
-                                              (独立本机审批 + preflight)
-                                                           ▼
-                                                       validated
-                                                           │
-                                                 (20:00 统一内核渲染)
-                                                           ▼
-                                                         ready
-                                                           │
-                                             (22:00 独立全量 QC + 原子切换)
-                                                           ▼
-                                                       published
-```
+1. 导出不可变清单：作业 ID、各层身份、行 ID 与顺序、预期数量、台词摘要、输出格式、用途、请求和清单摘要。显示稿和朗读稿不得混淆。模型不接触音源目录；语音端不需要完整曲库。
+2. 开发使用可指定长度、丢包和失败的替身；可选本机系统试读。现有 `tools/tts/` 和合成日语参考只验证 preview。正式声线需另设获准配置及听审。人工交接与未来 Colab/Drive 共用同一清单，不把切换 provider 当审批。
+3. 未来按 [`docs/COLAB.md`](COLAB.md) 执行单卡批处理，短句分桶、初始 batch 8，超显存减半。一次只跑一个有效 run，逐包送达，最后写完成收据；NAS 只消费收据列明且哈希相符的包。部分中断续传，重复收据幂等。成功和失败都释放这一唯一会话，独立清理器处理宿主中断；确认资源释放失败时告警、暂停新申请。GPU 不等待人工核对，也不负责发布。没有卡或不可自动授权时保留手工入口。
+4. 在隔离区验收完整集合、每行文本及 WAV 摘要、音频完整解码、时长、静音和音色身份。当前交换的干声目标为单声道 24 kHz PCM16，混音时统一重采样。拒绝少行、多行、陈旧改稿、错误用途和同一缓存键不同音频。提交前再次核对活跃 run 和租约。预览不能覆盖已批准文件。
+5. 正式资格由本机独立审核记录决定，不能从 ZIP 内的 `publishable` 推断。对照版本 `tts_exchange.py` 仍使用该布尔值选择 `take_purpose`；必须补齐清单用途比对、独立批准与撤销回归。批准可按完整批次和固定策略执行，保留审计，不能靠输入包自证。未通过的 take 永远不能混入正式版本。
 
-- **租约围栏（Lease Fencing）**：`jobs` 表使用 `lease_owner` + 单调递增 `lease_epoch` 原子条件更新；长任务运行期间独立续租并刷新心跳，失租旧实例对产物目录、状态和指针的写入全部拒绝。
-- **独立 Staging 与安全清理**：每次渲染写入 `.staging-<service_date>-<rev>-<run_id>`；`cleanup_old_revisions` 默认 `dry_run=True`，严格只枚举符合 `^\d{4}-\d{2}-\d{2}$` 且含 `manifest.json` 的过期正式日版，二次读取数据库保护集，永不触碰 `demo_sandbox`、`evergreen`、活动/回滚/待播版本与未知目录。
+## E-07 · 时间线编译、混音与音质
 
-## 4. 关键架构决策记录（ADR）
+目标 M3：`overlap_mixer.py` 的试听和 `production_mixer.py` 的正式路径共用一个编译器与分块内核，只替换输入素材提供器、输出位置和审核策略。开发时用可测频率、首拍脉冲、明确已知的人声区间测试。真实节目还需耳听。
 
-- **ADR-01（音频来源）**：主人本地提供音频文件，网易云仅作可选只读元信息补全；本地资格由可解码性、主人审批与曲池决定，不受平台下架影响。
-- **ADR-02（统一 48 kHz 采样时间线）**：全系统以 48 kHz 64 位整数采样、左闭右开 `[start, end)` 为唯一时间坐标；区分 `audioStartSample`（实际发声/跳转点）与 `foregroundStartSample`（UI 切卡点）。
-- **ADR-03（预览与生产双隔离）**：`preview` 与 `production` 在物理目录、缓存键与审批状态上严格隔离；ZIP 内自带的 `publishable` 布尔值绝不作为正式批准依据。
-- **ADR-04（单进程 SQLite + 单实例 Worker）**：面向家庭私用单机部署，避免引入 Redis/K8s/分布式队列带来的运维复杂度。
+对照版 `scheduler.py` 在 B 上标 `stinger` 或 `intentionalRoomTone`，预检却查 `assetPath/asset_path`。即使手工填了路径，正式渲染的非 M 分支仍只写台词再补零，音乐串行写入，不能听到真正交叠。先让排期、资产解析、预检、编译和编码共用一份决定；不准用插入空文件或跳过预检的方式打通。现有 `build_and_publish_evergreen` 还调用演示生成器，也未达到备用节目要求。
+
+### 7.1 时码算法
+
+编译器输入为冻结大纲、有效音频和话筒开闭决策。首次按实际 take 样本数加停顿排 L/P，取 M 完整长度，B 从批准素材 ID 和可循环区间解析。句子过长先返稿、重排或改用已批准备份，不能以 `min` 截字；短了收回预算，不给每段补整槽静音。`music_only` 从主时间线消除口播槽，重算所有受影响时刻。独占台标和铺在声音下的底声区分，视频房间声不重复录进主带。
+
+对口播结尾 `S` 与下曲，计算 `O=max(0,min(请求量,审核安全前奏,人声保护前可用量,允许交叠的语音尾部))`。各量换成相同采样单位；确认无主唱无需人声限制，未知风险或无确认安全窗则取 0。`audioStartSample=S-O`，`foregroundStartSample=S`。保留曲首，不从歌曲中跳过 O。音频片段可交叠，主卡按前景区间连续无洞。配音下低增益起播，在话尾后约 1 秒内平滑升回音乐目标，不以突然切音代替包络。
+
+例：口播 12.400s 结束，安全前奏 4.000s，其他条件允许请求 2.600s，则 `S=595200`、`O=124800`，第一拍 `470400` 即 9.800s，12.400s 切主卡。若首拍人声，O 为零，不能保留“前奏已经起来了”。最终长度按所有片段的绝对结束位置算，不用预算时长相加。重新核对整点锚、称呼、时段与字幕；越界则限次调整或返稿。
+
+### 7.2 输出与质检
+
+渲染器以 48k 双声道分块解码、叠加、包络、限制峰值并编码，不构造全天 Python 数组或常驻整日 PCM。处理滤镜延迟与跨块增益连续性。验证源版本后才读音源。B 不能只验文件存在，须证明确已发声；素材缺失或无法解码时，开始前给出具体 assetId。
+
+正式输出 `broadcast/<D>/<R>/day.m4a`（AAC、160 kb/s、faststart）、`manifest.json`、`cues.json`、`checksums.json`。`mix.m4a` 是试听文件名。目标增加内部混音决策及 `qc` 报告，不能将私人备注与文件路径投影给客户端。清单描述日版、时区、层级、真实长度、曲卡、发声与前景区间；字幕记录 `startMs/spokenEndMs/hideMs`，保留内部采样精度。
+
+发布和回滚共用严格验证：媒体与索引 hash、日版与 tier、非空节目、事件连续、字幕不越界、审批有效、全程解码、48 kHz 双声道、总样本与服务日一致。编码 priming/padding 明确记录和补偿，不仅依赖容器时长。响度目标约 −16 LUFS，真峰上限 −1 dBTP，非有限值、解码异常和未解释的 −55 dB 以下持续 2.5 秒静音均阻断。不得关闭质检来通过样带。需要静默的特殊节目必须有独立审核规则后才可例外。
+
+回归至少在最终解码 AAC 里检出：交叠两频同时存在、升音曲线、第一拍保留、首拍主唱无口播、句尾未截、B 有能量、取消开麦后音乐连续、尾段无空洞。另测三秒成品冒充全天、坏校验值、错日和测试音均不能发布。常青只允许单独审核的无日期节目，不能调用 90 秒演示生成器冒充。
+
+## E-08 · Worker、幂等与原子发布
+
+前一日建议时间：08:00 冻结、09:00 编剧导出、18:00 查缺补录、20:00 渲染、22:00 预发布，次日 00:00 生效。按设备数据提前，不把某一轮轮询当作唯一触发。各步骤均读取持久状态，允许迟到、重启和人工指定版本。零点是播出边界，不应依赖恰在零点跑一次定时任务。
+
+- `draft`：输入已冻结；编剧成功分批落库，全部有效进入 `scripted`。
+- `scripted`：导出是单独检查点。写稿后导出失败时补导，不重写整日。`awaiting_voice` 等回包；仅预览进入 `preview_voiced`。零行也必须证明全部为合法闭麦。
+- `validated`：完整批准且材料可用才允许生产渲染；`rendering` 使用独立 staging。掉电重启先对账，不能永久卡住或误删其他执行人的临时结果。
+- `ready`：媒体和索引已齐，22 点单独执行严格 QC 和发布。不要再要求回到 `validated`。`published` 是该日期的选择，不等于当前时刻已经播出。重入不重复写历史。
+
+任务键包含日版、步骤、输入指纹；原子领取、owner 和递增 epoch 条件提交。长任务独立续租和服务健康信号，失租后不能修改业务行、改名、删除临时文件或切换指针。临时路径带 runId，同卷改名，切换前核对预期父版。持久检查点分别覆盖写稿、导出、收件、审批、回算、渲染、质检和发布。
+
+对照版 `worker_tick` 走旧扫描且未传 `strict_capacity=True`；写稿和导出仅从 `draft` 一起进入，写稿落库成功后导出失败可能无法重入。阶段末调用心跳不等于长任务全程续租。先加自动流程与手工严格模式对照、重启只补导、两位执行者交接三项回归。初始化时缺少今天的主带，不能拿为明天写的台词播放；需要人工单独准备今天或先用常青。
+
+失败原则：库失联保已有主带；模型失败只重试坏批；无批准声线时只允许单独排好并批准的纯音乐版；截止时保留合格原版，否则常青再否则 offline。保留历史回滚引用和活动回听租约。清理默认只预览，对受管日期和合法版本做白名单，排除演示、常青、staging、未知层级及所有受保护引用。执行前再核保护集。
+
+## E-09 · 监听接口、缓存与交互竞态
+
+现有 FastAPI 路由及目标行为：
+
+- `GET /healthz` 表示服务存活，`GET /readyz` 表示当前有媒体文件；无节目时后者为 503，不代替 QC。`GET /api/v1/now` 含 `serverNowMs, zone, serviceDate, revision, dayStartMs, dayEndMs, durationMs, mode, mediaUrl, current, next, windowCursor`，不可缓存。无带时 `mode=offline,mediaUrl=null`。
+- `GET /api/v1/next-day` 是预取线索，不是提前开播。`GET /api/v1/schedule?day=D&rev=R&cursor=0&limit=50` 按 `nextCursor` 翻页，limit 上限 200；专题索引按事件 ID 去重。过去、当前、未来按目标版本投影，未来不含口播全文。
+- `GET /api/v1/cues?day=D&rev=R&fromMs=0&toMs=90000` 取字幕窗口。当前日上限为已播位置加 5 秒，昨日按昨日已播范围；常青按循环窗口，不能比较日期字符串决定。缓存记录真实上下界，合并在途请求并有限退避。补测今天无主带或仅有常青时的昨日回听：对照版字幕和列表依赖当前发布，需独立解析用户钉住的旧日版。
+- `GET/HEAD /media/{day}/{revision}/day.m4a` 提供长度、ETag、字节 Range；正常分段 206，越界 416，If-Range 失配返回完整版本。未发布和未来日版不可按路径直接取。整日文件的 UI 禁止快进只防误操作，不承诺对有文件访问权的人隐藏未播音频。
+
+前端用 `serverNowMs + RTT/2` 估计响应到达时刻，再用单调计时器外推，按可见日版窗口限制播放位置。`loadedmetadata` 到达时重新算目标点；字幕使用真实音频 `currentTime`。请求、用户操作与媒体源各有代次，晚到回调必须匹配日期、版本、代次与 `currentSrc`。列表失败保留有效主带。直播换日由时钟、唤醒、主动开机和 ended 共同触发；回听钉住旧版。横竖切换只更换舞台，按实际周期保存相位，首帧呈现再替换；总静音独立于暂停和睡眠。
+
+## E-10 · 必须有的运行证据
+
+每个 run 记录状态、版本、输入摘要、阶段耗时、最近进展、阻断原因、是否可重试与下一步；维度包括库差异、曲池缺口、模型用量、命中与补录、音频时长、编码速度、峰值内存、剩余空间和当前/次日选择。日志不含私有曲单、凭据、原文整稿或上传会话。告警优先级从高到低：当前无有效媒体；明日无法按时完成；审核或资源不足；可选数据源降级。后两种不能伪造成停播。回归与实机检验见 [NAS 开工单](design/NAS-START.md)。
