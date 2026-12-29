@@ -7,8 +7,8 @@
 | 阶段 | 目标 | 当前状态 |
 | --- | --- | --- |
 | **M0** | 保护既有成果（08A–08E 回归基线、防覆盖、沙箱保护、租约围栏、审批隔离、前端竞态） | ✅ 已完成（离线回归全部通过） |
-| **M1** | 纵向打通「一首歌 → 事实依据 → 口播与双向溯源报告」+ 随手加 20 首歌场景 | 🚧 本轮实现中 |
-| **M2** | 从一首扩到一天（曲池容量预检、七时段大纲、严格/可重复策略、两日 24h dry-run 与午夜接续） | 🚧 本轮实现中 |
+| **M1** | 纵向打通「一首歌 → 事实依据 → 口播与双向溯源报告」+ 随手加 20 首歌场景 | ✅ 已完成（离线集成回归 5/5 通过 + `m1-demo` 可复现） |
+| **M2** | 从一首扩到一天（曲池容量预检、七时段大纲、严格/可重复策略、两日 24h dry-run 与午夜接续） | ✅ 已完成（离线集成回归 2/2 通过 + `pool-capacity`） |
 | **M3** | 统一 48 kHz 混音内核接入生产路径（真正消费 overlap、B 资产、music_only 重排与严格发布阻断） | ⏳ 下一阶段（试听内核已就绪，生产全量统一待接） |
 | **M4** | 真机 NAS / 双设备同步 / 真实授权服务（DeepSeek / Colab / NCM）端到端验收 | ⏳ 待真机环境 |
 
@@ -31,20 +31,20 @@
 
 | ID | 需求 | 代码位置 | 测试覆盖 | 状态 |
 | --- | --- | --- | --- | --- |
-| `M1-01` | 四层曲库表（`scan_runs`/`library_snapshots`/`source_files`/`recording_versions`）与关系表（`event_music_links`/`line_fact_refs`/`external_matches`/`fact_records`/`owner_overrides`） | `server/db.py`, `server/library.py` | `tests_py/test_m1_library_vertical.py` | 🚧 实现中 |
-| `M1-02` | 只读扫描快照保护（空挂载/中断保留旧快照、同内容改名保留校对、同路径换音退役旧版、20 文件批量分类） | `server/library.py` | `tests_py/test_m1_library_vertical.py` | 🚧 实现中 |
-| `M1-03` | 音频标签读取 + LRC 逐行 JSON/普通歌词署名解析 +「纯音乐与人声冲突」安全拦截 | `server/library.py` | `tests_py/test_m1_library_vertical.py` | 🚧 实现中 |
-| `M1-04` | 可选 NCM 离线 fixture 补全、多证据打分、高置信自动关联 vs `needs_review` 人工锁定/拒绝 | `server/library.py`, `integrations/ncm/ncm_reader.py` | `tests_py/test_m1_library_vertical.py` | 🚧 实现中 |
-| `M1-05` | 严格按 `recording_version_id`/`work_key`/`album` 绑定事实卡，修复 `deepseek_editor.py` 同艺人串题问题 | `server/deepseek_editor.py`, `server/prompts/system_v3.txt` | `tests_py/test_m1_library_vertical.py` | 🚧 实现中 |
-| `M1-06` | `library-inspect` 双向溯源（录音↔日版/文案、台词↔证据）+ `m1-demo` 一键本地闭环命令 | `server/library.py`, `server/cli.py` | `tests_py/test_m1_library_vertical.py` | 🚧 实现中 |
+| `M1-01` | 四层曲库表（`scan_runs`/`library_snapshots`/`source_files`/`recording_versions`）与关系表（`event_music_links`/`line_fact_refs`/`external_matches`/`fact_records`/`owner_overrides`） | `server/db.py`, `server/library.py` | `tests_py/test_m1_library_vertical.py` | ✅ 已完成 |
+| `M1-02` | 只读扫描快照保护（空挂载/中断保留旧快照、同内容改名保留校对、同路径换音退役旧版、20 文件批量分类） | `server/library.py` | `tests_py/test_m1_library_vertical.py` | ✅ 已完成 |
+| `M1-03` | 音频标签读取 + LRC 逐行 JSON/普通歌词署名解析 +「纯音乐与人声冲突」安全拦截 | `server/library.py` | `tests_py/test_m1_library_vertical.py` | ✅ 已完成 |
+| `M1-04` | 可选 NCM 离线 fixture 补全、多证据打分、高置信自动关联 vs `needs_review` 人工锁定/拒绝 | `server/library.py`, `integrations/ncm/ncm_reader.py` | `tests_py/test_m1_library_vertical.py` | ✅ 已完成 |
+| `M1-05` | 严格按 `recording_version_id`/`work_key`/`album` 绑定事实卡，修复 `deepseek_editor.py` 同艺人串题问题 | `server/deepseek_editor.py`, `server/prompts/system_v3.txt` | `tests_py/test_m1_library_vertical.py` | ✅ 已完成 |
+| `M1-06` | `library-inspect` 双向溯源（录音↔日版/文案、台词↔证据）+ `m1-demo` 一键本地闭环命令 | `server/library.py`, `server/cli.py` | `tests_py/test_m1_library_vertical.py` | ✅ 已完成 |
 
 ### M2 · 全天容量预检与两日 24h Dry-Run
 
 | ID | 需求 | 代码位置 | 测试覆盖 | 状态 |
 | --- | --- | --- | --- | --- |
-| `M2-01` | 曲池容量测算（唯一可用总时长、最短循环、重复率、缺口秒数、受限时段）与严格模式阻断 | `server/scheduler.py`, `server/cli.py` (`pool-capacity`) | `tests_py/test_m2_capacity_and_24h.py` | 🚧 实现中 |
-| `M2-02` | 两日 24h 合成元数据 dry-run、七时段分布、三级冷却、跨午夜不重复、节日与预算为 0 校验 | `server/scheduler.py` | `tests_py/test_m2_capacity_and_24h.py` | 🚧 实现中 |
-| `M2-03` | D 日新增曲目默认进入 D+2；显式新建 `D+1/r002` 影响面预览而不覆盖 `r001` | `server/library.py`, `server/scheduler.py` | `tests_py/test_m2_capacity_and_24h.py` | 🚧 实现中 |
+| `M2-01` | 曲池容量测算（唯一可用总时长、最短循环、重复率、缺口秒数、受限时段）与严格模式阻断 | `server/scheduler.py`, `server/cli.py` (`pool-capacity`) | `tests_py/test_m2_capacity_and_24h.py` | ✅ 已完成 |
+| `M2-02` | 两日 24h 合成元数据 dry-run、七时段分布、三级冷却、跨午夜不重复、节日与预算为 0 校验 | `server/scheduler.py` | `tests_py/test_m2_capacity_and_24h.py` | ✅ 已完成 |
+| `M2-03` | D 日新增曲目默认进入 D+2；显式新建 `D+1/r002` 影响面预览而不覆盖 `r001` | `server/scheduler.py` (`preview_r002_impact`) | `tests_py/test_m2_capacity_and_24h.py` | ✅ 已完成 |
 
 ### M3 · 统一 48 kHz 生产混音与严格发布
 

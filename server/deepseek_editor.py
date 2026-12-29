@@ -19,6 +19,7 @@ from .scheduler import SAMPLE_RATE_48K, daypart_for_minute
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 SYSTEM_PROMPT_V1_PATH = PROMPTS_DIR / "system_v1.txt"
 SYSTEM_PROMPT_V2_PATH = PROMPTS_DIR / "system_v2.txt"
+SYSTEM_PROMPT_V3_PATH = PROMPTS_DIR / "system_v3.txt"
 
 ALLOWED_SLOT_KEYS = {"slotId", "decision", "trackId", "teaser", "lines", "direction", "factIds", "memory"}
 ALLOWED_LINE_KEYS = {"displayText", "ttsText"}
@@ -86,6 +87,12 @@ def load_system_prompt_v1() -> str:
 
 def load_system_prompt_v2() -> str:
     return SYSTEM_PROMPT_V2_PATH.read_text(encoding="utf-8").strip()
+
+
+def load_system_prompt_v3() -> str:
+    if SYSTEM_PROMPT_V3_PATH.is_file():
+        return SYSTEM_PROMPT_V3_PATH.read_text(encoding="utf-8").strip()
+    return load_system_prompt_v2()
 
 
 @dataclass
@@ -297,6 +304,15 @@ def fixture_provider_call(
                 }
             )
         else:
+            bound_facts = spec.get("verifiedMusicFacts") or []
+            inst_facts = [f for f in bound_facts if f.get("fieldName") == "instrument"]
+            cited_ids: list[str] = []
+            if inst_facts:
+                inst_names = "、".join(f["value"] for f in inst_facts[:2])
+                l1 = f"我本来只打算看一眼演奏名单，结果看见了{inst_names}。"
+                l2 = "有点意思。这一首，我也想安静听完。"
+                mem = f"演奏名单里的{inst_names}"
+                cited_ids = [f["factId"] for f in inst_facts[:2]]
             slots_out.append(
                 {
                     "slotId": spec["slotId"],
@@ -311,7 +327,7 @@ def fixture_provider_call(
                         "transition": "under_last_line" if int(spec.get("safeIntroMs", 0)) >= 2000 else "clean",
                         "fixtureStub": True,
                     },
-                    "factIds": [],
+                    "factIds": cited_ids,
                     "memory": mem,
                 }
             )
@@ -445,7 +461,7 @@ def generate_scripts_for_day_plan(
     """
     init_db(db_path)
     cfg = load_deepseek_config()
-    system_prompt = load_system_prompt_v2()
+    system_prompt = load_system_prompt_v3()
 
     if provider_fn is None:
         if cfg.provider == "deepseek":
@@ -470,7 +486,7 @@ def generate_scripts_for_day_plan(
         ]
         tracks_by_id = {
             r["id"]: dict(r)
-            for r in conn.execute("SELECT id, title, artist FROM tracks").fetchall()
+            for r in conn.execute("SELECT id, work_key, title, artist FROM tracks").fetchall()
         }
         facts = [
             dict(r)
@@ -479,7 +495,33 @@ def generate_scripts_for_day_plan(
                 (service_date, service_date),
             ).fetchall()
         ]
-        allowed_fact_ids = [f["id"] for f in facts]
+        # Non-music station calendar facts allowed across slots
+        station_calendar_fact_ids = [f["id"] for f in facts if f["category"] != "music"]
+
+        # Load scoped fact_records (M1) valid on service_date
+        scoped_fact_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM fact_records
+                WHERE review_state = 'approved'
+                  AND valid_from <= ? AND valid_to >= ?
+                """,
+                (service_date, service_date),
+            ).fetchall()
+        ]
+        facts_by_scope: dict[str, list[dict[str, Any]]] = {}
+        fact_by_id: dict[str, dict[str, Any]] = {}
+        for fr in scoped_fact_rows:
+            facts_by_scope.setdefault(fr["scope_id"], []).append(fr)
+            fact_by_id[fr["fact_id"]] = fr
+
+        # Load locked/auto_matched album scopes per recording_version_id
+        album_scope_by_rec: dict[str, str] = {}
+        for em in conn.execute(
+            "SELECT recording_version_id, album_id FROM external_matches WHERE state IN ('locked', 'auto_matched') AND album_id != ''"
+        ).fetchall():
+            album_scope_by_rec[em["recording_version_id"]] = f"album:ncm:{em['album_id']}"
 
         # Identify events that already have voiced lines so reruns NEVER wipe them!
         voiced_event_ids = {
@@ -504,6 +546,7 @@ def generate_scripts_for_day_plan(
         ]
 
         slot_specs: list[dict[str, Any]] = []
+        slot_music_links: dict[str, list[tuple[str, str, int]]] = {}
         skipped_voiced = 0
         for idx, ev in enumerate(events):
             if ev["kind"] not in ("L", "P"):
@@ -516,6 +559,13 @@ def generate_scripts_for_day_plan(
             next_m = next((events[j] for j in range(idx + 1, len(events)) if events[j]["kind"] == "M"), None)
             prev_t = tracks_by_id.get(prev_m["track_id"]) if prev_m and prev_m["track_id"] else None
             next_t = tracks_by_id.get(next_m["track_id"]) if next_m and next_m["track_id"] else None
+
+            links_for_slot: list[tuple[str, str, int]] = []
+            if prev_m:
+                links_for_slot.append((prev_m["event_id"], "previous", 0))
+            if next_m:
+                links_for_slot.append((next_m["event_id"], "next", 1))
+            slot_music_links[ev["event_id"]] = links_for_slot
 
             # Read frozen budget_json (never overwritten by model direction)
             budget = json.loads(ev.get("budget_json") or "{}")
@@ -530,20 +580,58 @@ def generate_scripts_for_day_plan(
             # STRICT: read safeIntroMs from frozen next_m.overlap_intro_ms, NEVER from tracks table!
             frozen_safe_intro_ms = int(next_m["overlap_intro_ms"]) if next_m else 0
 
-            # Bind verifiedMusicDetails strictly to matching neighbor track title/artist (never broadcast Bach to every track!)
-            track_tokens = {
-                str(tok).lower()
+            # STRICT M1-05: Bind music facts ONLY by exact recording_version_id / work_key / matched album scope
+            # NEVER match by shared artist substring across different tracks!
+            bound_music_facts: list[dict[str, Any]] = []
+            bound_fact_ids: list[str] = list(station_calendar_fact_ids)
+            seen_fids: set[str] = set(bound_fact_ids)
+
+            for role_name, m_ev, t_row in (("previous", prev_m, prev_t), ("next", next_m, next_t)):
+                if not m_ev or not t_row:
+                    continue
+                rec_id = m_ev.get("recording_version_id") or t_row["id"]
+                scopes_to_check = [rec_id, t_row.get("work_key") or ""]
+                if rec_id in album_scope_by_rec:
+                    scopes_to_check.append(album_scope_by_rec[rec_id])
+                for sc_id in scopes_to_check:
+                    if not sc_id:
+                        continue
+                    for fr in facts_by_scope.get(sc_id, []):
+                        if fr["fact_id"] not in seen_fids:
+                            seen_fids.add(fr["fact_id"])
+                            bound_fact_ids.append(fr["fact_id"])
+                            bound_music_facts.append(
+                                {
+                                    "factId": fr["fact_id"],
+                                    "role": role_name,
+                                    "targetMusicEventId": m_ev["event_id"],
+                                    "scopeKind": fr["scope_kind"],
+                                    "fieldName": fr["field_name"],
+                                    "value": fr["value"],
+                                    "source": fr["source"],
+                                    "evidenceRef": fr["evidence_ref"],
+                                }
+                            )
+
+            # Fallback for legacy calendar_facts with category='music': match ONLY exact title (never artist!)
+            exact_titles = {
+                str(t["title"]).strip().lower()
                 for t in (prev_t, next_t)
-                if t
-                for tok in (t.get("title", ""), t.get("artist", ""))
-                if tok and len(str(tok).strip()) >= 2
+                if t and str(t.get("title") or "").strip()
             }
+            legacy_matched_details: list[str] = []
+            for f in facts:
+                if f["category"] == "music" and exact_titles:
+                    content_low = f["content"].lower()
+                    if any(ttl in content_low for ttl in exact_titles):
+                        legacy_matched_details.append(f["content"])
+                        if f["id"] not in seen_fids:
+                            seen_fids.add(f["id"])
+                            bound_fact_ids.append(f["id"])
+
             matched_music_details = [
-                f["content"]
-                for f in facts
-                if f["category"] == "music"
-                and any(tok in f["content"].lower() for tok in track_tokens)
-            ]
+                f"{mf['fieldName']}: {mf['value']} ({mf['scopeKind']})" for mf in bound_music_facts
+            ] + legacy_matched_details
 
             slot_specs.append(
                 {
@@ -576,8 +664,9 @@ def generate_scripts_for_day_plan(
                         else None
                     ),
                     "verifiedMusicDetails": matched_music_details,
+                    "verifiedMusicFacts": bound_music_facts,
                     "safeIntroMs": frozen_safe_intro_ms,
-                    "allowedFactIds": allowed_fact_ids,
+                    "allowedFactIds": bound_fact_ids,
                     "maxHan": int(budget.get("maxHan", 110)),
                     "maxLines": int(budget.get("maxLines", 5)),
                     "targetSpeechMs": int(budget.get("targetSpeechMs", 24_000)),
@@ -614,13 +703,13 @@ def generate_scripts_for_day_plan(
                 s_copy["continuityState"] = {"previousSummary": previous_summary}
                 enriched_batch.append(s_copy)
 
+            # NEVER broadcast all musicFacts at top level — each slot carries ONLY its own bound verifiedMusicFacts!
             payload = {
                 "serviceDate": service_date,
                 "timezone": plan["timezone"],
                 "daypart": enriched_batch[0]["daypart"],
                 "holidayFacts": [f for f in facts if f["category"] == "holiday"],
                 "loreFacts": [f for f in facts if f["category"] == "lore"],
-                "musicFacts": [f for f in facts if f["category"] == "music"],
                 "previousSummary": previous_summary,
                 "avoidOpenings": avoid_openings[-8:],
                 "slots": enriched_batch,
@@ -686,10 +775,25 @@ def generate_scripts_for_day_plan(
                 "DELETE FROM plan_lines WHERE service_date = ? AND revision = ? AND event_id = ? AND status != 'voiced'",
                 (service_date, revision, sid),
             )
+            conn.execute(
+                "DELETE FROM event_music_links WHERE service_date = ? AND revision = ? AND speech_event_id = ?",
+                (service_date, revision, sid),
+            )
+            for music_eid, role_name, pos_idx in slot_music_links.get(sid, []):
+                conn.execute(
+                    """
+                    INSERT INTO event_music_links (
+                        service_date, revision, speech_event_id, music_event_id, role, position
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (service_date, revision, sid, music_eid, role_name, pos_idx),
+                )
+
             dir_payload = dict(out.get("direction") or {})
             dir_payload["decision"] = out.get("decision", "speak")
             if dir_payload["decision"] == "music_only":
                 lines = []
+            cited_fact_ids = list(out.get("factIds") or [])
             conn.execute(
                 """
                 UPDATE plan_events
@@ -700,10 +804,11 @@ def generate_scripts_for_day_plan(
                     out.get("teaser"),
                     json.dumps(dir_payload, ensure_ascii=False),
                     out.get("memory") or "",
-                    json.dumps(out.get("factIds") or [], ensure_ascii=False),
+                    json.dumps(cited_fact_ids, ensure_ascii=False),
                     sid,
                 ),
             )
+            slot_mf_by_id = {mf["factId"]: mf for mf in spec.get("verifiedMusicFacts") or []}
             for l_idx, line in enumerate(lines, start=1):
                 line_id = f"{sid}-L{l_idx:02d}"
                 d_txt = str(line["displayText"]).strip()
@@ -718,6 +823,24 @@ def generate_scripts_for_day_plan(
                     """,
                     (line_id, service_date, revision, sid, l_idx, d_txt, t_txt, s_hash),
                 )
+                conn.execute("DELETE FROM line_fact_refs WHERE line_id = ?", (line_id,))
+                if l_idx == 1 and cited_fact_ids:
+                    for fid in cited_fact_ids:
+                        mf = slot_mf_by_id.get(fid)
+                        fr = fact_by_id.get(fid)
+                        conn.execute(
+                            """
+                            INSERT INTO line_fact_refs (
+                                line_id, fact_version_id, target_music_event_id, scope_kind
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (
+                                line_id,
+                                fid,
+                                mf["targetMusicEventId"] if mf else None,
+                                (mf["scopeKind"] if mf else (fr["scope_kind"] if fr else "station_calendar")),
+                            ),
+                        )
                 total_lines += 1
 
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -730,7 +853,7 @@ def generate_scripts_for_day_plan(
         service_date=service_date,
         revision=revision,
         provider=cfg.provider,
-        prompt_version="system_v2",
+        prompt_version="system_v3",
         total_slots=len(slot_specs),
         skipped_already_voiced_slots=skipped_voiced,
         spoken_slots=spoken_slots,
