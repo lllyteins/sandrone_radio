@@ -1,8 +1,8 @@
-# 第七频段 · NAS 真机部署前代码缺口与实施清单（PRE_DEPLOY_CODE_GAPS）
+# 第七频段 · NAS 真机部署前代码缺口与实施计划（PRE_DEPLOY_CODE_GAPS）
 
 [设计入口](design/README.md) · [工程契约](ARCHITECTURE.md) · [里程碑路线图](ROADMAP.md) · [NAS 开工单](design/NAS-START.md) · [运维手册](OPERATIONS.md)
 
-> **文档状态**：基于基线 `779e356`（代码对照 `b3c1bb1`）梳理。用于记录在**外部资源与硬件条件均已明确**的前提下，代码仓库中仍欠缺、会直接阻断真机上线或正式开播的实现项，并作为后续按序开发与 `N-02`–`N-08` 真机验收的施工单。
+> **文档状态**：已按 `97dc2c3`（Delivery 11）与 **GitHub Issue #1**（两轮离线复审记录）同步更新。本文档既是剩余部署阻断项的权威追踪表，也是按子任务（`T1`–`T7`）逐项修复、回归、合并至 `main` 的实施计划。
 
 ---
 
@@ -10,132 +10,106 @@
 
 | 维度 | 当前状态 | 对代码与部署的直接要求 |
 | --- | --- | --- |
-| **本地曲库** | 已就绪，位于 NAS `Music` 目录 | 以只读卷挂载到 `/music:ro`，通过 `library.py` 快照扫描入库与人工确认。 |
-| **NAS 存储（纯机械硬盘 HDD）** | 无 SSD，全机械硬盘 | **可以继续使用 SQLite WAL**（核心红线是禁止放在 SMB/NFS 网络共享盘，而非禁止本地 HDD）。需确保 `/state` 挂载在 NAS 本地文件系统，并在代码层补齐 HDD 友好的 WAL `PRAGMA` 调优与 `N-05` 真机编码速率实测。 |
-| **编剧模型（DeepSeek API）** | 已就绪 | 需先对齐 `system_v3` JSON 契约与逐句 `factIds` 落库，再切换 `DEEPSEEK_PROVIDER=deepseek`（先小批实测）。 |
-| **TTS 语音合成（Colab + Drive）** | 已确定走 Colab；脚本将更新 | 等主人推送更新后重新 `git fetch` 对齐；Docker/宿主侧需明确 `tools/tts/` 运行位置，并提供 Colab CLI 与 Drive OAuth 登录入口。 |
-| **B 类包装音效** | 可用 Google AI（如 Gemini / Flow 等）生成 | 生成台标（`stinger`）、无口播房间底噪、常青无日期资产后放入 NAS 独立只读卷 `/assets:ro`；代码需支持统一资产清单解析。 |
-| **网易云 CLI（可选元信息）** | 等 Docker 拉起后安装并由主人登录 | 当前运行镜像不含 Node，需补充独立非 root Node sidecar（绝不挂入 `radio-web`），安装 `@music163/ncm-cli@0.1.7` 交主人登录。 |
+| **本地曲库** | 已就绪，位于 NAS `Music` 目录 | 以只读卷挂载到 `/music:ro`，通过 `library.py` 快照扫描入库与人工确认；**冷启先只起 `radio-web`，`radio-worker` 显式启用**。 |
+| **NAS 存储（纯机械硬盘 HDD）** | 无 SSD，全机械硬盘 | **继续使用 SQLite WAL**（红线是禁止 SMB/NFS，而非本地 HDD）。**不将全局 `synchronous=NORMAL` 当冷启前提**（保障审批与发布记录断电持久性）；优先修复 `library.py` 扫描期的**整轨 PCM 驻留内存**与**写事务过长**（流式计数、事务外探测、短事务提交快照）。 |
+| **编剧模型（DeepSeek API）** | 已就绪 | 第 11 轮已兼容 v3 字段与逐句 `line_fact_refs`；接入前须先完成 `R4`（补全提示词 `{"slots":[...]}` 根结构与校验失败降级阻断）。 |
+| **TTS 语音合成（Colab + Drive）** | 已合入 `tools/tts/private_batch.py` 与本机审批表 | 移除“等待脚本推送”项；剩余需统一普通 `import-tts` 与渲染预检对 `tts_reviews` 本机有效审批的判定（`T4`）。 |
+| **B 类包装音效** | 将用 Google AI（Gemini / Flow 等）生成 | 放入 NAS 独立只读卷 `/assets:ro`；无需等正式音效即可先用合成测试音频完成 `R5` 统一混音与解码断言。 |
+| **网易云 CLI（可选元信息）** | 等 Docker 拉起后安装并由主人登录 | 通过 Compose `profiles` 提供独立非 root Node sidecar（绝不挂入 `radio-web`），安装 `@music163/ncm-cli@0.1.7`。 |
 
 ---
 
-## 2. 代码缺口清单（按阻断优先级排序）
+## 2. 第 11 轮（`97dc2c3`）已完成项
 
-### P0 · 直接阻断真实 DeepSeek / 正式混音 / 真机部署
+- [x] **私有 TTS 批处理与本机审批表**：`tools/tts/private_batch.py`、`tools/tts/test_private_batch.py`、`tts_reviews` / `tts_review_wavs` / `tts_review_revocations` 及 `revoke_tts_review`。
+- [x] **v3 字段兼容与逐句溯源**：`server/deepseek_editor.py` 已识别 v3 新字段并支持逐句 `line_fact_refs` 落库。
+- [x] **Worker 初步接入与 Compose 基础透传**：`server/worker.py` 已调用 `scan_library_snapshot` 并拆分 `script` / `export_tts` 检查点；`docker-compose.yml` 已透传 `RADIO_WORKER_POOL_ID`、`RADIO_WORKER_INTERVAL_SEC`。
 
-#### GAP-01 · `E-05` DeepSeek 编剧合同与逐句事实溯源未对齐
-- **关联条款**：`E-05`、`M1-05`
+---
+
+## 3. Issue #1 剩余阻断项与分步实施计划（`T1`–`T7`）
+
+每完成一个子任务：补齐离线回归测试 → 全量通过 → 更新本清单勾选状态 → 合并至 `main` 并推送。
+
+### T1 · 修复 R1（曲库迁移）+ R2（部分缺失/未挂载）+ HDD 流式扫描与短事务
+- **状态**：`[ ] 待开始`
+- **关联**：Issue #1 `R1`、`R2`；HDD 扫描优化
 - **代码定位**：
-  - `server/deepseek_editor.py`：`ALLOWED_SLOT_KEYS`（L24）、`ALLOWED_LINE_KEYS`（L25）、`l_idx == 1` 事实引用落库（L827）
-  - `server/prompts/system_v3.txt`
-  - `.env.example`（默认 `DEEPSEEK_MODEL=deepseek-flash`）
-- **当前问题**：
-  1. `system_v3.txt` 要求输出 `transition`、逐句 `factIds` / `pauseAfterMs`、`requestedOverlapMs`、`storyThread`、`memoryDelta` 等字段，但 `deepseek_editor.py` 的白名单仍停留在旧结构，直接开启真实 DeepSeek API 会触发字段校验拒绝。
-  2. 当前落库逻辑只在 `l_idx == 1` 时写入 `line_fact_refs`，导致多句口播无法实现真正的逐句溯源。
-  3. 缺少“只重试坏 slot、超长拆批、请求摘要/用量/拒绝原因持久化与费用硬上限”的完整保护。
-- **改造要求**：
-  - 将提示词版本、请求/响应 schema、fixture、解析器与落库统一到 v3 契约；
-  - 改为逐句读取 `line.factIds` 并校验该事实 ID 属于当前 slot 且解析到合法目标事件；
-  - 补双行离线回归测试（第 1 句无事实闲聊、第 2 句引用特定曲目事实，验证第 1 句 0 条引用、第 2 句精确反查）；
-  - 明确 `.env.example` / `docker-compose.yml` 中的 `DEEPSEEK_MODEL` 与预算上限配置。
+  - `server/library.py`（L261–287 整轨 PCM 读取、L777–804 写 `tracks` 触发 `REPLACE` 级联删除、L834–847 缺失分支）
+  - `server/scheduler.py`（L139–161 排播查询仍读 `tracks.playable`）
+  - `server/worker.py`（L173–205 扫描 `aborted_*` 后未中止下游）
+- **改造内容**：
+  1. **R1 显式幂等迁移**：旧 `trk-*` 在首次 `scan_library_snapshot` 时按同内容匹配显式迁移至 `rv-*`（同步迁移 `pool_members` 的禁播/收藏/权重/时段、多池与历史关联），禁止 `INSERT OR REPLACE` 触发外键级联清空；重复运行幂等；同路径换内容严禁继承批准；未获准曲目不会自动变可播。
+  2. **R2 文件状态聚合与扫描中止阻断**：
+     - 按录音聚合所有剩余可用 `source_files`：有副本自动切到可用副本，全部缺失/损坏时从 `approvedEligibleCount`、容量测算、排播与预检中一致排除；恢复同内容文件后自动对齐并保留原有审批。
+     - `worker.py` 遇到 `aborted_*`（未挂载/空根/骤降）时保留旧快照、将本次生产任务记为可重试并**立刻中止本次新节目生产**（绝不继续 `plan`/`script`/`export_tts`），同时不影响已发布广播。
+  3. **HDD 流式探测与短事务**：`library.py` 音频解码统计改为分块流式计数（不把整轨 PCM 驻留内存），文件哈希/FFprobe/LRC 解析全部放在 SQLite 事务之外，仅在提交快照时短事务落库。
+- **验收回归**：旧 `trk-*` 多池/禁播/收藏/权重/历史迁移 + 幂等重跑 + 同路径换内容不继承 + 部分缺失/副本切换/恢复对齐 + 未挂载 `aborted_unmounted` 中止下游。
 
-#### GAP-02 · `E-07` 生产混音尚未接入统一 48 kHz 交叠内核 & B 类素材口径分裂
-- **关联条款**：`E-07`、`M3-01`、`M3-02`
-- **代码定位**：
-  - `server/production_mixer.py`（L93、L194、L896 `build_and_publish_evergreen`）
-  - `server/overlap_mixer.py`
-  - `server/scheduler.py`（L484 `{"stinger": "wood"}`、L546 `{"intentionalRoomTone": True}`）
-- **当前问题**：
-  1. `overlap_mixer.py` 的 48 kHz 交叠试听内核与 `production_mixer.py` 的正式整日渲染尚未合一：正式渲染不会按 `overlap_intro_ms` 执行口播下压前奏入歌，也不消除 `music_only` 空洞。
-  2. `scheduler.py` 在 B 类事件写入 `stinger` / `intentionalRoomTone`，但预检与资产解析口径尚未统一到 `/assets` 清单，且缺少“B 类素材确已发声”的解码验证。
-  3. `build_and_publish_evergreen` 仍调用 90 秒演示生成器，不满足“无日期获准常青节目或诚实 `offline`”的产品底线。
-- **改造要求**：
-  - 抽取统一时间线编译器与 48 kHz 双声道分块混音内核，由试听与正式渲染共同调用（流式分块，不驻留整日 PCM）；
-  - 严格实现 `audioStartSample = S - O` 与 `foregroundStartSample = S` 的双时间轴、首拍人声 `O=0` 保护、平滑回升包络与 `music_only` 消空洞；
-  - 统一 B 类素材 ID → `/assets` 文件路径解析与预检，并验证最终解码 AAC 中 B 类事件能量与双频交叠；
-  - 移除 `build_and_publish_evergreen` 对 90 秒演示音的依赖。
+### T2 · 修复 R3（严格容量按时段硬校验与默认严格配置）
+- **状态**：`[ ] 待开始`
+- **关联**：Issue #1 `R3`
+- **代码定位**：`server/scheduler.py`（L386–418 冷却放宽、L690–710 容量分析）、`server/worker.py`、`docker-compose.yml`、`.env.example`
+- **改造内容**：
+  1. `analyze_pool_capacity` 与 `generate_day_plan` 共用同一时段匹配逻辑，按各时段真实目标时长与冷却规则核算，不再仅以“每时段 ≥ 1 小时”放行。
+  2. 严格模式下禁止用反复循环同一批录音冒充容量充足（排播后做硬约束复核，不满足则明确报错并列出缺口时段与秒数）；允许有界重复需显式配置。
+  3. 生产 `worker` 默认开启严格容量（`RADIO_WORKER_STRICT_CAPACITY=true`），并在 `docker-compose.yml` 与 `.env.example` 透传可配置。
+- **验收回归**：复现 Issue #1 的 15 首 `late_night` 场景，确认 `strict_capacity=True` 明确拒排并报告 `late_night` 缺口。
 
-#### GAP-03 · `E-06` TTS 正式审批与用途校验闭环未完成
-- **关联条款**：`E-06`、`M0-04`
-- **代码定位**：`server/tts_exchange.py`（L392–L399、L502–L546）、`server/db.py`、`tools/tts/`
-- **当前问题**：
-  1. `tts_exchange.py` 目前仍依据回包 ZIP 内 `cues.json` 的 `publishable` 布尔值选择 `take_purpose`（`production` / `preview`），未能做到“正式资格仅由本机独立审核记录决定，绝不凭输入包自证”。
-  2. 缺少本机批次/单条审核与撤销 CLI 及对应状态机回归。
-  3. `tools/tts/` 脚本尚未纳入可与 NAS 联动的运行形态（当前 `Dockerfile` 仅打包了 `server/` 与 `dist/`）。
-- **改造要求**：
-  - 导出清单绑定预期 `purpose`，导入时严格比对清单用途，禁止用 ZIP 内 `publishable` 直接提权；
-  - 增加本机独立审批与撤销记录（如 `approve-tts` / `revoke-tts`），未批准 take 永不可进入正式渲染；
-  - 待主人更新仓库内 Colab 脚本并 `git fetch` 后，复核 `tools/tts/` 与 `server/tts_exchange.py` 的清单、收据与校验契约。
+### T3 · 修复 R4（v3 批次根结构提示词与校验失败降级阻断）
+- **状态**：`[ ] 待开始`
+- **关联**：Issue #1 `R4`
+- **代码定位**：`server/prompts/system_v3.txt`、`server/deepseek_editor.py`（L222–236、L739–770）、`server/tts_exchange.py`（L48–79）
+- **改造内容**：
+  1. 在 `server/prompts/system_v3.txt` 明确写出批次根结构 `{"slots":[...]}`、每个 `slotId` 恰好出现一次及标准 JSON 示例。
+  2. 在 `deepseek_editor.py` 明确区分“模型主动返回 `music_only`”、“缓存全命中”与“结构/事实校验失败导致的降级”，持久化失败原因、请求用量与预算上限检查。
+  3. 校验失败达到阈值时将日版标记为失败/需人工介入（暂停下游导出，绝不可因 `packs=0` 自动推进为 `validated`），同时确保合法的纯音乐计划（主动 `music_only` 或预算 0）不被误拦。
+- **验收回归**：离线构造单对象错误根结构响应，验证不误入 `validated`；验证合法纯音乐计划与标准 `{"slots":[...]}` 正常通过。
 
-#### GAP-04 · Docker / Compose 部署配置缺口（`/assets`、Worker 变量、Colab/NCM 工具容器）
-- **关联条款**：`E-03`、`E-06`、`E-08`、`N-02`
-- **代码定位**：`docker-compose.yml`、`Dockerfile`、`.env.example`
-- **当前问题**：
-  1. `.env.example` 定义的 `RADIO_WORKER_POOL_ID` 与 `RADIO_WORKER_INTERVAL_SEC` 未透传到 `docker-compose.yml` 的 `radio-worker.environment`。
-  2. `docker-compose.yml` 缺少 `/assets:ro`（存放 Google AI 生成的台标/房间底噪/常青素材）挂载卷与对应环境变量 `RADIO_ASSETS_DIR`。
-  3. 缺少供主人登录后运行 `@music163/ncm-cli@0.1.7` 的独立非 root Node sidecar（可选 profile），以及运行 `tools/tts/`（Colab CLI + Drive OAuth）的独立容器或宿主安装脚本说明。
-- **改造要求**：
-  - 在 `docker-compose.yml` 透传 `RADIO_WORKER_POOL_ID`、`RADIO_WORKER_INTERVAL_SEC`、`RADIO_ASSETS_DIR`，新增 `/assets:ro` 挂载；
-  - 通过 Docker Compose `profiles` 增加可选的 `ncm-cli`（Node 24 + `@music163/ncm-cli@0.1.7`，独立非 root volume 保存登录态，不接触 `radio-web`）与 `tts-runner`（含 `tools/tts/`、`google-colab-cli==0.8.1` 与独立凭证目录），方便容器拉起后直接发登录链接给主人授权。
+### T4 · 统一 TTS 本机审批资格判定
+- **状态**：`[ ] 待开始`
+- **关联**：Issue #1 复审记录 02（已完成与待核对）
+- **代码定位**：`server/tts_exchange.py`（L392–408）、`server/production_mixer.py`（L218–240）
+- **改造内容**：
+  1. 统一普通 `import-tts` 与 `private_batch.py` 的正式资格判定：外来 ZIP 只能入候选/预览，正式可播资格必须以本机 `tts_reviews`（且未在 `tts_review_revocations` 中撤销）和对应音频摘要为准。
+  2. `preflight_production_plan` 校验每条待渲染语音在 `tts_reviews` 中具备有效未撤销审批且磁盘 WAV 摘要一致。
+- **验收回归**：覆盖“候选未审拒渲 → 本机审批后可渲 → 跨日缓存复用 → 撤销审批后拒渲且跨日不可复用”。
 
----
+### T5 · 修复 R5（统一 48 kHz 交叠混音内核、`music_only` 消空槽、B 素材混入与常青清理）
+- **状态**：`[ ] 待开始`
+- **关联**：Issue #1 `R5`、`M3-01`、`M3-02`
+- **代码定位**：`server/production_mixer.py`（L93、L189–197、L439–487、L896）、`server/overlap_mixer.py`、`server/scheduler.py`
+- **改造内容**：
+  1. 统一时间线重排：`music_only`（主动无口播）消除空槽并重算后续事件时码、字幕与换日边界，不补静音。
+  2. B 类素材（`stinger` / `intentionalRoomTone`）预检与渲染共用同一解析器（支持 `/assets` 目录映射与显式路径），实际解码并混入输出音频流。
+  3. 正式流式渲染接入与试听一致的 48 kHz 双声道交叠/淡入内核（消费 `overlap_intro_ms`、首拍人声保护、`audioStartSample = S - O` 与 `foregroundStartSample = S` 双时间轴）。
+  4. 移除 `build_and_publish_evergreen` 对 90 秒演示音的调用，改用获准无日期常青资产或明确返回 `offline`。
+- **验收回归**：53 秒短测与多频测试信号解码 AAC 断言——验证无 `-55 dB / 2.5 s` 异常静音、B 素材实际发声、交叠区间双频同时检出、首拍主唱无压声、不放宽静音 QC。
 
-### P1 · 阻断常驻自动调度（开启 `radio-worker` 前必须完成）
+### T6 · 修复 R6（渲染全阶段失败恢复、长任务独立续租与租约代次保护）
+- **状态**：`[ ] 待开始`
+- **关联**：Issue #1 `R6`、`M0-05`、`M3-03`
+- **代码定位**：`server/production_mixer.py`（L385–439、L509–595）、`server/worker.py`（L274–301）、`server/jobs.py`
+- **改造内容**：
+  1. 覆盖 FFmpeg `Popen` 启动、编码过程、解码探测、清单/checksums 写入、目录原子切换与 DB 提交各阶段异常，确保失败时 `day_plans.status` 回退/标记为可恢复状态，后续 worker tick 可自动重试而不永久卡死在 `rendering`。
+  2. 启动恢复时按租约、staging/成品目录产物与数据库状态对账：目录已就位且校验完整但未提交 `ready` 时复核后补提交，绝不覆盖已发布版本。
+  3. 为长任务（扫描/渲染）增加独立后台续租线程，所有业务状态更新、目录改名、staging 清理与最终提交前核对 `owner` 与 `lease_epoch`（过期执行者被严格拒绝）。
+- **验收回归**：注入 `Popen` `OSError`、编码后探测失败、清单写入失败、目录已就位未提交、过期租约执行者尝试提交/清理 5 类故障并验证恢复。
 
-#### GAP-05 · `E-03` / `E-04` / `E-08` Worker 尚未切换新曲库快照、严格容量与检查点拆分
-- **关联条款**：`E-03`、`E-04`、`E-08`、`M0-05`、`M1-02`、`M2-01`、`M3-03`
-- **代码定位**：`server/worker.py`（L24、L170 及阶段流转）、`server/jobs.py`
-- **当前问题**：
-  1. `worker.py` 仍调用旧式 `scan_music_library` 而非 `library.py` 快照扫描，可能绕过空挂载保护与五维审批状态。
-  2. `worker_tick` 调用 `generate_day_plan` 时未传 `strict_capacity=True`，与手动 CLI 准入不一致。
-  3. 写稿（`draft → scripted`）与导出 TTS 包合并在同一步进入，写稿成功而导出失败时无法断点补导。
-  4. 长任务（扫描、编剧、24h 渲染）缺少后台周期续租（heartbeat）以及失租后禁止写入业务行/改名/删 staging 的全路径围栏。
-- **改造要求**：
-  - 切换 `worker.py` 消费 `library.py` 活动快照与获准曲池，开启 `strict_capacity=True`；
-  - 拆分 `draft → scripted` 与 `scripted → awaiting_voice` 两个独立检查点；
-  - 为长任务补齐独立续租与失租阻断回归测试（两位执行者交接、重启只补导、严格容量一致）。
-
-#### GAP-06 · 纯机械硬盘（HDD）上的 SQLite WAL 调优
-- **关联条款**：`E-02`、`N-02`
-- **代码定位**：`server/db.py`（L377–L379）
-- **当前问题**：
-  - 当前 `connect_db` 仅设置了 `journal_mode=WAL`、`busy_timeout=5000`、`foreign_keys=ON`，未显式设置 `synchronous=NORMAL`（WAL 默认 `FULL` 在机械硬盘上每次提交都会额外 `fsync`，增加随机寻道延迟）。
-- **改造要求**：
-  - 在 `server/db.py` 中增加 `PRAGMA synchronous=NORMAL;`、将 `busy_timeout` 调整为 `10000`（并可按需设置 `PRAGMA temp_store=MEMORY;`），同时保留本地卷检测提示（绝不放在 SMB/NFS）。
-  - 在 `N-05` 真机实测 HDD 上 24h 流式编码速度与 I/O 占用，若速度低于 `12×` 则通过提前 `worker` 渲染时间窗解决，无需替换 SQLite。
+### T7 · 补齐 Docker/Compose（`/assets:ro`、严格容量、可选 `ncm-cli` / `tts-runner`）与收口回归
+- **状态**：`[ ] 待开始`
+- **关联**：Issue #1 冷启建议、`GAP-04`、`GAP-07`（昨日离线回听独立解析）
+- **代码定位**：`docker-compose.yml`、`.env.example`、`server/app.py`、`docs/PRE_DEPLOY_CODE_GAPS.md`、`docs/ROADMAP.md`
+- **改造内容**：
+  1. `docker-compose.yml` 默认以 `radio-web` 冷启友好方式配置（`radio-worker` 通过 profile 显式启用或清晰标注），透传 `RADIO_WORKER_STRICT_CAPACITY`、`RADIO_ASSETS_DIR` 并挂载 `/assets:ro`；通过 `profiles` 增加可选 `ncm-cli`（独立非 root Node sidecar）与 `tts-runner` 方便主人登录后授权。
+  2. 补齐今日 `offline`/`evergreen` 时对用户钉住的昨日合法日版独立解析（`/schedule` 与 `/cues`）及回归测试。
+  3. 跑通全量后端 `pytest`、前端 `vitest` + `typecheck` + `build`、`tools/tts/` 全部测试与 `docker compose config` 校验，更新本文档与 `docs/ROADMAP.md`。
 
 ---
 
-### P2 · 边缘场景与运维易用性补齐
+## 4. 容器拉起后需要主人亲自完成的授权项
 
-#### GAP-07 · `E-09` 今日无主带或仅常青时的昨日回听独立解析
-- **关联条款**：`P-02`、`E-09`、`M0-06`
-- **代码定位**：`server/app.py`、`src/LiveRadioApp.tsx`
-- **当前问题**：
-  - 当今天处于 `offline` 或 `evergreen` 时，已钉住昨日 `day/rev` 进行回听的客户端请求 `/api/v1/schedule` 与 `/api/v1/cues` 仍过度依赖当前发布日状态，需支持按用户钉住的合法历史日版独立解析（已过期则返回明确到期提示）。
-
-#### GAP-08 · `E-04` / `E-05` 重排影响预览 CLI 封装与跨段记忆依赖图重验
-- **关联条款**：`P-04`、`E-04`、`E-05`、`M2-03`
-- **代码定位**：`server/cli.py`、`server/scheduler.py`、`server/deepseek_editor.py`
-- **当前问题**：
-  - `preview_r002_impact` 已在 `scheduler.py` 实现并通过单测，但尚未封装为 `server.cli` 子命令；
-  - 换曲或删改前序事件时，对后续跨段回收故事（`storyThread`）的依赖图重验待补齐。
-
----
-
-## 3. 容器拉起后需要主人亲自完成的授权与交接项
-
-等上述 Docker 配置就绪并在 NAS 拉起容器后，需要主人交互式完成以下 4 项（均不在仓库保存任何凭据）：
-
-1. **DeepSeek API Key**：写入 NAS 本地 `./secrets/deepseek_api_key`（权限 `0600`），仅只读挂载给 `radio-worker`。
-2. **Google Colab CLI 登录**：在 `tts-runner` 容器/宿主执行 `colab` 登录，获取 OAuth 链接交给主人浏览器完成授权。
-3. **Google Drive OAuth 登录**：配置 `drive.file` 最小权限 OAuth（`RADIO_DRIVE_CREDENTIALS`，权限 `0600`，仅留 NAS 侧，绝不上 GPU）。
-4. **网易云 CLI 登录（可选）**：在独立 `ncm-cli` sidecar 中执行 `ncm-cli login`，由主人完成扫码/账号登录与歌单 ID 配置。
-
----
-
-## 4. 建议实施顺序
-
-1. **Wave 1（立即执行，解锁 DeepSeek + NAS 冷启）**：`GAP-01`（`E-05` 编剧合同与逐句溯源）+ `GAP-06`（HDD SQLite WAL 调优）+ `GAP-04`（Compose `/assets:ro`、Worker 变量与可选 `ncm-cli`/`tts-runner` sidecar）。
-2. **Wave 2（同步等待主人更新 Colab 脚本后 `git fetch`）**：`GAP-02`（`M3` 统一 48 kHz 生产混音、B 类素材校验与移除常青 90s 演示音）+ `GAP-03`（`E-06` TTS 本机独立审批与脚本契约对齐）。
-3. **Wave 3（常驻接管前）**：`GAP-05`（Worker 新快照、严格容量、写稿/导出检查点与全程续租）+ `GAP-07` / `GAP-08`，随后按 [`docs/design/NAS-START.md`](design/NAS-START.md) 逐关完成 `N-02`–`N-08` 实机放行。
+1. **DeepSeek API Key**：写入 NAS `./secrets/deepseek_api_key`（`0600`），仅只读挂载给 `radio-worker`。
+2. **Google Colab CLI & Drive OAuth**：在 `tts-runner` 中完成登录与 `drive.file` 授权（凭据仅留 NAS 侧 `0600`）。
+3. **私有参考音色 Profile**：在仓库外私有目录（`0700`/`0600`）配置参考 WAV、SHA256 与权利记录。
+4. **网易云 CLI（可选）**：在独立 `ncm-cli` sidecar 中完成登录与歌单 ID 配置。
