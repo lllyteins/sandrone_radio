@@ -270,14 +270,14 @@ def test_job_idempotency_and_crash_recovery(tmp_path: Path):
     assert j1.attempts == 1
 
     # Simulate crash/failure -> retry resumes with attempts=2
-    fail_job(db_path, j1.job_id, "transient timeout")
+    fail_job(db_path, j1, "transient timeout")
     j2 = acquire_or_reuse_job(db_path, "2026-12-30", "r001", "script", "hash-abc")
     assert j2.job_id == j1.job_id
     assert j2.attempts == 2
     assert j2.already_completed is False
 
     # Complete -> subsequent call reuses completed job without re-running!
-    complete_job(db_path, j2.job_id, {"lines": 12})
+    complete_job(db_path, j2, {"lines": 12})
     j3 = acquire_or_reuse_job(db_path, "2026-12-30", "r001", "script", "hash-abc")
     assert j3.already_completed is True
     assert j3.job_id == j1.job_id

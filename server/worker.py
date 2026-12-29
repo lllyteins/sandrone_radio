@@ -6,14 +6,15 @@ import socket
 import time
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .calendar_facts import seed_offline_calendar_facts
 from .config import RadioConfig, load_config
 from .db import connect_db, init_db
+from .calendar_facts import seed_offline_calendar_facts
 from .deepseek_editor import generate_scripts_for_day_plan
-from .jobs import acquire_or_reuse_job, complete_job, fail_job, heartbeat_job
+from .jobs import LeaseLostError, acquire_or_reuse_job, complete_job, fail_job, heartbeat_job
 from .pools import add_all_playable_tracks_to_pool
 from .production_mixer import (
     preflight_production_plan,
@@ -28,35 +29,64 @@ logger = logging.getLogger("sandrone_radio.worker")
 
 
 def make_worker_owner() -> str:
-    return f"worker-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    return f"worker-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
 
-def resolve_holiday_tag_for_date(db_path, service_date: str) -> str | None:
-    """
-    Resolve holiday_tag strictly from tomorrow's target service_date and verified calendar_facts,
-    NEVER from the host machine's current date!
-    """
+def resolve_holiday_tag_for_date(db_path: Path, service_date: str) -> str | None:
+    """Resolve holiday tag strictly from target service_date (YYYY-MM-DD) & verified calendar_facts."""
+    mmdd = service_date[5:10]
+    if mmdd == "01-01":
+        return "new_year"
+    if mmdd == "12-31":
+        return "new_year_eve"
+    if mmdd in ("12-24", "12-25"):
+        return "christmas"
+    if mmdd in ("12-26", "12-27", "12-28", "12-29", "12-30"):
+        return "post_christmas"
+
     conn = connect_db(db_path)
     try:
         row = conn.execute(
             """
-            SELECT id, content FROM calendar_facts
-            WHERE date_start <= ? AND date_end >= ? AND category = 'holiday' AND spoiler_level != 'blocked'
-            ORDER BY id ASC LIMIT 1
+            SELECT fact_id, title FROM calendar_facts
+            WHERE category = 'holiday'
+              AND (valid_from IS NULL OR valid_from <= ?)
+              AND (valid_to IS NULL OR valid_to >= ?)
+            ORDER BY id DESC LIMIT 1
             """,
             (service_date, service_date),
         ).fetchone()
-        if not row:
-            return None
-        fid = str(row["id"]).lower()
-        content = str(row["content"])
-        if "0101" in fid or "元旦" in content:
-            return "new_year"
-        if "1231" in fid or "年末" in content:
-            return "year_end"
-        if "1225" in fid or "圣诞" in content:
-            return "winter_holiday"
-        return fid
+        return str(row["fact_id"]) if row else None
+    finally:
+        conn.close()
+
+
+def _get_plan_status(db_path: Path, service_date: str, revision: str) -> str | None:
+    conn = connect_db(db_path)
+    try:
+        row = conn.execute(
+            "SELECT status FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, revision),
+        ).fetchone()
+        return str(row["status"]) if row else None
+    finally:
+        conn.close()
+
+
+def _resolve_target_revision(db_path: Path, service_date: str, explicit_revision: str | None) -> str:
+    if explicit_revision:
+        return explicit_revision
+    conn = connect_db(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT revision FROM day_plans
+            WHERE service_date = ? AND status != 'superseded'
+            ORDER BY updated_at DESC, revision DESC LIMIT 1
+            """,
+            (service_date,),
+        ).fetchone()
+        return str(row["revision"]) if row else "r001"
     finally:
         conn.close()
 
@@ -64,29 +94,36 @@ def resolve_holiday_tag_for_date(db_path, service_date: str) -> str | None:
 def worker_tick(
     config: RadioConfig,
     now_local: datetime | None = None,
-    pool_id: str = "default",
+    pool_id: str | None = None,
     auto_expand_pool: bool = False,
     lease_owner: str | None = None,
+    revision: str | None = None,
+    target_date: str | None = None,
+    voice_version: str | None = None,
+    reference_id: str = "",
 ) -> dict[str, Any]:
     """
-    Single idempotent pass of the NAS daily production worker:
-    - Uses a unique per-instance lease_owner.
-    - NEVER expands a manually curated pool unless auto_expand_pool=True is explicitly requested!
-    - NEVER auto-publishes synthetic 90s demo_synth audio as evergreen.
-    - NEVER overwrites an already-published live day revision with fixed 'r001'.
-    - Resolves tomorrow's holiday_tag from tomorrow's target service_date & verified calendar_facts.
-    - Enforces strict step dependency chain (08:00 plan -> 09:00 script/export -> 18:00 voice check
-      -> 20:00 render ONLY when preflight passes -> 22:00 pre-publish ONLY when ready).
+    Single idempotent pass of the NAS daily production worker driven strictly by persistent DB state:
+    - 08:00+ : if no plan exists -> scan_and_plan -> status='draft'
+    - 09:00+ : if status == 'draft' -> script_and_export -> status='scripted'/'awaiting_voice'
+    - 18:00+ : if status in ('scripted','awaiting_voice','preview_voiced','validated') -> voice check
+    - 20:00+ : if status == 'validated' -> preflight & render -> status='ready'
+    - 22:00+ : if status == 'ready' -> independently verify & atomic publish -> status='published'
+    - status == 'published' (or already in published_days for target revision) -> idempotent no-op.
+    Never relies on in-memory `render_ok` across ticks or restarts, and fences all job commits with owner+epoch.
     """
     config.ensure_dirs()
     init_db(config.db_path)
     owner = lease_owner or make_worker_owner()
+    effective_pool = pool_id or os.environ.get("RADIO_WORKER_POOL_ID", "default")
 
-    # Write worker heartbeat file for Docker healthcheck
     hb_file = config.state_dir / "worker_heartbeat.txt"
-    hb_file.write_text(f"{datetime.now().isoformat()} {owner}\n", encoding="utf-8")
 
-    # Seed offline calendar_facts if table is completely empty
+    def _touch_heartbeat() -> None:
+        hb_file.write_text(f"{datetime.now().isoformat()} {owner}\n", encoding="utf-8")
+
+    _touch_heartbeat()
+
     conn = connect_db(config.db_path)
     try:
         fact_cnt = conn.execute("SELECT COUNT(*) AS n FROM calendar_facts").fetchone()["n"]
@@ -97,12 +134,13 @@ def worker_tick(
 
     tz = ZoneInfo(config.timezone)
     now_dt = now_local or datetime.now(tz)
-    tomorrow = (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+    tomorrow = target_date or (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
     hour = now_dt.hour
-    revision = "r001"
+    target_rev = _resolve_target_revision(config.db_path, tomorrow, revision)
+    holiday_tag = resolve_holiday_tag_for_date(config.db_path, tomorrow)
     actions: list[str] = []
 
-    # Never overwrite an already-published live day
+    # Check if THIS target revision is already published (allows r002 replacement if explicitly targeted)
     conn = connect_db(config.db_path)
     try:
         already_pub = conn.execute(
@@ -111,120 +149,141 @@ def worker_tick(
         ).fetchone()
     finally:
         conn.close()
-    if already_pub:
+    if already_pub and (revision is None or already_pub["revision"] == target_rev):
         return {
             "nowLocal": now_dt.isoformat(),
             "targetDate": tomorrow,
-            "holidayTag": resolve_holiday_tag_for_date(config.db_path, tomorrow),
+            "revision": already_pub["revision"],
+            "holidayTag": holiday_tag,
             "actions": [f"already_published:{tomorrow}/{already_pub['revision']}"],
         }
 
-    holiday_tag = resolve_holiday_tag_for_date(config.db_path, tomorrow)
+    plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
-    # 08:00+ Scan library & plan tomorrow (respecting curated pool boundary!)
-    plan_ok = False
-    if hour >= 8:
+    # 08:00+ Scan library & plan tomorrow if no plan exists yet
+    if hour >= 8 and plan_status is None:
         job = acquire_or_reuse_job(
-            config.db_path, tomorrow, revision, "scan_and_plan", f"{tomorrow}-{pool_id}", lease_owner=owner
+            config.db_path, tomorrow, target_rev, "scan_and_plan", f"{tomorrow}-{effective_pool}", lease_owner=owner
         )
-        if job.already_completed:
-            plan_ok = True
-        else:
+        if not job.already_completed:
             try:
                 scan_music_library(config.music_dir, config.db_path)
                 if auto_expand_pool:
-                    add_all_playable_tracks_to_pool(config.db_path, pool_id)
+                    add_all_playable_tracks_to_pool(config.db_path, effective_pool)
                 plan = generate_day_plan(
                     config.db_path,
                     config.channel_id,
                     tomorrow,
-                    pool_id,
-                    revision=revision,
+                    effective_pool,
+                    revision=target_rev,
                     tz_name=config.timezone,
                     holiday_tag=holiday_tag,
                 )
-                heartbeat_job(config.db_path, job.job_id)
-                complete_job(
-                    config.db_path,
-                    job.job_id,
-                    {"events": plan.total_events, "holidayTag": holiday_tag},
-                )
-                actions.append(f"planned:{tomorrow}/{revision}:holiday={holiday_tag}")
-                plan_ok = True
+                heartbeat_job(config.db_path, job)
+                _touch_heartbeat()
+                complete_job(config.db_path, job, {"events": plan.total_events, "holidayTag": holiday_tag})
+                actions.append(f"planned:{tomorrow}/{target_rev}:holiday={holiday_tag}")
+            except LeaseLostError as exc:
+                actions.append(f"plan_lease_lost:{exc}")
             except Exception as exc:
-                fail_job(config.db_path, job.job_id, str(exc))
+                try:
+                    fail_job(config.db_path, job, str(exc))
+                except LeaseLostError:
+                    pass
                 actions.append(f"plan_failed:{exc}")
+        plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
-    # 09:00+ Script & export TTS ONLY if plan succeeded
-    script_ok = False
-    if hour >= 9 and plan_ok:
+    # 09:00+ Script & export TTS ONLY if plan_status == 'draft'
+    if hour >= 9 and plan_status == "draft":
         job = acquire_or_reuse_job(
-            config.db_path, tomorrow, revision, "script_and_export", f"{tomorrow}-{revision}", lease_owner=owner
+            config.db_path, tomorrow, target_rev, "script_and_export", f"{tomorrow}-{target_rev}", lease_owner=owner
         )
-        if job.already_completed:
-            script_ok = True
-        else:
+        if not job.already_completed:
             try:
-                rep = generate_scripts_for_day_plan(config.db_path, tomorrow, revision)
-                exp = export_tts_packages(config.db_path, config.exchange_dir, tomorrow, revision)
-                complete_job(
+                rep = generate_scripts_for_day_plan(config.db_path, tomorrow, target_rev)
+                eff_voice = voice_version or os.environ.get("RADIO_VOICE_VERSION", "ch0713-production-v1")
+                exp = export_tts_packages(
                     config.db_path,
-                    job.job_id,
-                    {"lines": rep.total_lines, "exportedPacks": len(exp.packs)},
+                    config.exchange_dir,
+                    tomorrow,
+                    target_rev,
+                    voice_version=eff_voice,
+                    reference_id=reference_id,
                 )
-                actions.append(f"scripted_and_exported:{tomorrow}/{revision}")
-                script_ok = True
+                heartbeat_job(config.db_path, job)
+                _touch_heartbeat()
+                complete_job(config.db_path, job, {"lines": rep.total_lines, "exportedPacks": len(exp.packs)})
+                actions.append(f"scripted_and_exported:{tomorrow}/{target_rev}")
+            except LeaseLostError as exc:
+                actions.append(f"script_lease_lost:{exc}")
             except Exception as exc:
-                fail_job(config.db_path, job.job_id, str(exc))
+                try:
+                    fail_job(config.db_path, job, str(exc))
+                except LeaseLostError:
+                    pass
                 actions.append(f"script_failed:{exc}")
+        plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
-    # 18:00+ Voice completeness check
-    if hour >= 18 and script_ok:
-        pf = preflight_production_plan(config, tomorrow, revision)
+    # 18:00+ Voice completeness check (only while awaiting voice / validated)
+    if hour >= 18 and plan_status in ("scripted", "awaiting_voice", "preview_voiced", "validated"):
+        pf = preflight_production_plan(config, tomorrow, target_rev)
         if not pf.ok:
             actions.append(f"voice_check_pending:{len(pf.reasons)}_issues")
         else:
             actions.append("voice_check_ready")
 
-    # 20:00+ Render ONLY if preflight passes (status == 'validated' & all takes publishable)
-    render_ok = False
-    if hour >= 20 and script_ok:
-        pf = preflight_production_plan(config, tomorrow, revision)
+    # 20:00+ Render ONLY when persistent status == 'validated' (never re-render 'ready' or 'published'!)
+    if hour >= 20 and plan_status == "validated":
+        pf = preflight_production_plan(config, tomorrow, target_rev)
         if pf.ok:
             job = acquire_or_reuse_job(
-                config.db_path, tomorrow, revision, "render", f"{tomorrow}-{revision}", lease_owner=owner
+                config.db_path, tomorrow, target_rev, "render", f"{tomorrow}-{target_rev}",
+                lease_owner=owner, lease_seconds=1800,
             )
-            if job.already_completed:
-                render_ok = True
-            else:
+            if not job.already_completed:
                 try:
-                    res = render_plan_streaming_m4a(config, tomorrow, revision)
-                    complete_job(config.db_path, job.job_id, {"durationMs": res.duration_ms})
-                    actions.append(f"rendered:{tomorrow}/{revision}")
-                    render_ok = True
+                    _touch_heartbeat()
+                    res = render_plan_streaming_m4a(config, tomorrow, target_rev)
+                    heartbeat_job(config.db_path, job, lease_seconds=1800)
+                    _touch_heartbeat()
+                    complete_job(config.db_path, job, {"durationMs": res.duration_ms})
+                    actions.append(f"rendered:{tomorrow}/{target_rev}")
+                except LeaseLostError as exc:
+                    actions.append(f"render_lease_lost:{exc}")
                 except Exception as exc:
-                    fail_job(config.db_path, job.job_id, str(exc))
+                    try:
+                        fail_job(config.db_path, job, str(exc))
+                    except LeaseLostError:
+                        pass
                     actions.append(f"render_failed:{exc}")
         else:
             actions.append(f"render_blocked:{pf.reasons[0]}")
+        plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
-    # 22:00+ Pre-publish ONLY if render succeeded & status == 'ready'
-    if hour >= 22 and render_ok:
+    # 22:00+ Pre-publish driven strictly by persistent status == 'ready' (survives separate ticks & restarts!)
+    if hour >= 22 and plan_status == "ready":
         job = acquire_or_reuse_job(
-            config.db_path, tomorrow, revision, "publish", f"{tomorrow}-{revision}", lease_owner=owner
+            config.db_path, tomorrow, target_rev, "publish", f"{tomorrow}-{target_rev}", lease_owner=owner
         )
         if not job.already_completed:
             try:
-                publish_revision(config, tomorrow, revision, mode="live", strict_production_qc=True)
-                complete_job(config.db_path, job.job_id, {"published": True})
-                actions.append(f"published:{tomorrow}/{revision}")
+                _touch_heartbeat()
+                publish_revision(config, tomorrow, target_rev, mode="live", strict_production_qc=True)
+                complete_job(config.db_path, job, {"published": True})
+                actions.append(f"published:{tomorrow}/{target_rev}")
+            except LeaseLostError as exc:
+                actions.append(f"publish_lease_lost:{exc}")
             except Exception as exc:
-                fail_job(config.db_path, job.job_id, str(exc))
+                try:
+                    fail_job(config.db_path, job, str(exc))
+                except LeaseLostError:
+                    pass
                 actions.append(f"publish_failed:{exc}")
 
     return {
         "nowLocal": now_dt.isoformat(),
         "targetDate": tomorrow,
+        "revision": target_rev,
         "holidayTag": holiday_tag,
         "actions": actions,
     }

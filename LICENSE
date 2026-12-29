@@ -1,0 +1,10 @@
+# License & Rights Notice
+
+This repository (**Sandrone Radio / 第七频段 CH 0713**) is an unofficial, non-commercial fan project.
+All rights to original code and documentation remain reserved by the repository owner unless an explicit open-source license is separately granted by the owner.
+
+## Third-Party & Fan Asset Boundaries
+- Character concepts, names, and world lore references belong to their respective copyright holders.
+- Third-party music metadata in candidate lists is reference-only and grants no audio redistribution or streaming license.
+- Local audio recordings, third-party CLI tools (`@music163/ncm-cli`, `google-colab-cli`), and pretrained TTS models (`Qwen3-TTS`) remain subject to their respective licenses and terms of service.
+- Synthetic test voices included in `tools/tts/` (`Ono_Anna` reference) are strictly for non-publishable offline preview testing and must not be represented as official voice acting.

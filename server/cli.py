@@ -56,14 +56,16 @@ def main(argv: list[str] | None = None) -> int:
     p_exp = sub.add_parser("export-tts", help="Export pending TTS lines into Colab-compatible task packs")
     p_exp.add_argument("--date", required=True)
     p_exp.add_argument("--rev", default="r001")
-    p_exp.add_argument("--voice-version", default="sandrone-test-v1")
+    p_exp.add_argument("--voice-version", default="ch0713-ono-anna-test-v1")
+    p_exp.add_argument("--reference-id", default="")
+    p_exp.add_argument("--purpose", choices=["preview", "production"], default="preview")
 
     p_imp = sub.add_parser("import-tts", help="Validate and import a returned Colab TTS ZIP by jobId")
     p_imp.add_argument("--job-id", required=True)
     p_imp.add_argument("--zip", required=True)
     p_imp.add_argument("--require-publishable", action="store_true")
 
-    p_mix = sub.add_parser("build-demo-broadcast", help="Mix and publish 90s real-audio test broadcast")
+    p_mix = sub.add_parser("build-demo-broadcast", help="Mix and publish 90s real-audio test broadcast in isolated demo_sandbox")
     p_mix.add_argument("--date", default=None, help="Service date YYYY-MM-DD")
     p_mix.add_argument("--rev", default="r001-demo90s", help="Revision identifier")
 
@@ -177,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             args.date,
             args.rev,
             voice_version=args.voice_version,
+            reference_id=args.reference_id,
+            purpose=args.purpose,
         )
         print(
             json.dumps(
@@ -209,10 +213,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "build-demo-broadcast":
-        mix_res = build_demo_90s_broadcast(cfg, service_date=args.date, revision=args.rev)
+        from dataclasses import replace
+
+        demo_state = cfg.state_dir / "demo_sandbox"
+        demo_work = cfg.work_dir / "demo_sandbox"
+        demo_broadcast = cfg.broadcast_dir / "demo_sandbox"
+        demo_cfg = replace(cfg, state_dir=demo_state, work_dir=demo_work, broadcast_dir=demo_broadcast)
+        demo_cfg.ensure_dirs()
+        init_db(demo_cfg.db_path)
+        mix_res = build_demo_90s_broadcast(demo_cfg, service_date=args.date, revision=args.rev)
         print(
             json.dumps(
                 {
+                    "isolatedSandbox": True,
                     "serviceDate": mix_res.service_date,
                     "revision": mix_res.revision,
                     "mediaPath": str(mix_res.media_path),

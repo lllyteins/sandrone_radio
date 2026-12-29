@@ -130,6 +130,9 @@ export function LiveRadioApp() {
   const liveClockMsRef = useRef<number>(0);
   const cuesCoveredUntilMsRef = useRef<number>(-1);
   const cueReqSeqRef = useRef<number>(0);
+  const cueInFlightRef = useRef<boolean>(false);
+  const cueBackoffUntilMsRef = useRef<number>(0);
+  const nowReqSeqRef = useRef<number>(0);
   const activeRevisionRef = useRef<string | null>(null);
   const activeServiceDateRef = useRef<string | null>(null);
   const activeProgrammeKeyRef = useRef<string | null>(null);
@@ -227,7 +230,11 @@ export function LiveRadioApp() {
    * Fetch cues proactively with composite identity (serviceDate|revision|playGen) & sequence guard
    * so out-of-order responses or same-name `r001` across consecutive days NEVER collide.
    */
-  const fetchCuesWindow = useCallback(async (serviceDate: string, rev: string, centerMs: number) => {
+  const fetchCuesWindow = useCallback(async (serviceDate: string, rev: string, centerMs: number, force = false) => {
+    if (!force && (cueInFlightRef.current || Date.now() < cueBackoffUntilMsRef.current)) {
+      return;
+    }
+    cueInFlightRef.current = true;
     const seq = ++cueReqSeqRef.current;
     const reqKey = `${serviceDate}|${rev}|${playGenRef.current}`;
     try {
@@ -240,10 +247,16 @@ export function LiveRadioApp() {
       if (seq !== cueReqSeqRef.current || activeProgrammeKeyRef.current !== reqKey) {
         return;
       }
+      cueBackoffUntilMsRef.current = 0;
       cuesCoveredUntilMsRef.current = res.toMs;
       setCues(res.cues);
     } catch {
-      // ignore transient cue fetch error
+      // Bounded backoff (2.5s) on transient cue fetch errors so slow networks don't hammer /cues every second
+      cueBackoffUntilMsRef.current = Date.now() + 2_500;
+    } finally {
+      if (seq === cueReqSeqRef.current) {
+        cueInFlightRef.current = false;
+      }
     }
   }, []);
 
@@ -270,11 +283,13 @@ export function LiveRadioApp() {
 
   const refreshFromServer = useCallback(
     async (samples = 3): Promise<LiveNowResponse | null> => {
+      const reqSeq = ++nowReqSeqRef.current;
       try {
         const synced = await syncLiveClock(
           () => fetchJson<LiveNowResponse>('/api/v1/now'),
           samples
         );
+        if (reqSeq !== nowReqSeqRef.current) return null;
         const data = synced.nowData;
         clockOffsetMsRef.current = synced.clockOffsetMs;
 
@@ -312,27 +327,28 @@ export function LiveRadioApp() {
           }
 
           await fetchAllSchedulePages(svcDate, data.revision);
-          await fetchCuesWindow(svcDate, data.revision, targetMs);
+          await fetchCuesWindow(svcDate, data.revision, targetMs, true);
         }
         return data;
       } catch {
-        activeRevisionRef.current = null;
-        activeServiceDateRef.current = null;
-        activeProgrammeKeyRef.current = null;
-        setNowMeta({
-          serverNowMs: Date.now(),
-          serviceDate: null,
-          zone: 'Asia/Shanghai',
-          dayStartMs: null,
-          dayEndMs: null,
-          revision: null,
-          mode: 'offline',
-          mediaUrl: null,
-          durationMs: 0,
-          current: null,
-          next: null,
-          windowCursor: 0,
-        });
+        if (reqSeq !== nowReqSeqRef.current) return null;
+        // Preserve last good media stream if already playing; only show offline on cold start
+        if (!activeRevisionRef.current) {
+          setNowMeta({
+            serverNowMs: Date.now(),
+            serviceDate: null,
+            zone: 'Asia/Shanghai',
+            dayStartMs: null,
+            dayEndMs: null,
+            revision: null,
+            mode: 'offline',
+            mediaUrl: null,
+            durationMs: 0,
+            current: null,
+            next: null,
+            windowCursor: 0,
+          });
+        }
         setErrorMessage('未能连接到电台服务，请检查本地 NAS 服务是否已启动。');
         return null;
       }

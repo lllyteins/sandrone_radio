@@ -68,6 +68,10 @@ def detect_unexpected_silences(
         "-",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise PreflightBlockedError(
+            [f"FFmpeg silencedetect failed (rc={res.returncode}): {res.stderr.strip()[:200]}"]
+        )
     starts = [float(m) for m in re.findall(r"silence_start:\s*([0-9.]+)", res.stderr)]
     ends = [float(m) for m in re.findall(r"silence_end:\s*([0-9.]+)", res.stderr)]
     out: list[tuple[float, float]] = []
@@ -85,6 +89,18 @@ class PreflightResult:
     reasons: list[str] = field(default_factory=list)
 
 
+def _resolve_b_asset_path(config: RadioConfig, direction: dict[str, Any]) -> Path | None:
+    """Resolve an optional B-event (stinger/room-tone) audio file from direction or assets dir."""
+    rel = direction.get("assetPath") or direction.get("asset_path")
+    if rel:
+        p = Path(str(rel))
+        if not p.is_absolute():
+            p = config.state_dir / p
+        if p.is_file():
+            return p
+    return None
+
+
 def preflight_production_plan(
     config: RadioConfig,
     service_date: str,
@@ -98,6 +114,7 @@ def preflight_production_plan(
     - Requires day_plans.status == 'validated' (rejects draft, scripted, awaiting_voice, preview_voiced, failed).
     - Requires contiguous events covering exact expected service day samples (unless allow_short_test=True for audition).
     - Verifies every music track file exists & matches content_hash.
+    - Verifies every B event resolves to a real decodable audio asset (a B-only day with no audio asset is blocked!).
     - Verifies every spoken event (L/P) that is NOT explicitly music_only has all lines voiced,
       publishable=1 on both plan_lines and voice_takes, matching script_hash, and decodable WAV.
     """
@@ -145,14 +162,16 @@ def preflight_production_plan(
                     f"Non-contiguous boundary between seq {events[i-1]['seq']} and {events[i]['seq']}"
                 )
 
-        # Verify every music track exists & matches content_hash
+        # Verify every music track exists & matches content_hash, and every B event has a real asset
         tracks = {
             r["id"]: dict(r)
             for r in conn.execute("SELECT id, rel_path, content_hash, playable FROM tracks").fetchall()
         }
         checked_track_hashes: dict[str, bool] = {}
+        has_playable_content = False
         for ev in events:
             if ev["kind"] == "M":
+                has_playable_content = True
                 tid = ev["track_id"]
                 tr = tracks.get(tid)
                 if not tr or not tr["playable"]:
@@ -167,6 +186,15 @@ def preflight_production_plan(
                     checked_track_hashes[tid] = actual_hash == tr["content_hash"]
                 if not checked_track_hashes[tid]:
                     reasons.append(f"Track content_hash mismatch for {tr['rel_path']}")
+            elif ev["kind"] == "B":
+                direction = json.loads(ev.get("direction_json") or "{}")
+                b_asset = _resolve_b_asset_path(config, direction)
+                if b_asset is None:
+                    reasons.append(
+                        f"B event {ev['event_id']} missing required audio asset (no stinger/room-tone file configured)"
+                    )
+                else:
+                    has_playable_content = True
 
         # Verify spoken lines & voice takes
         lines = [
@@ -197,6 +225,7 @@ def preflight_production_plan(
                 if not direction.get("degradedFallback") and direction.get("decision") != "music_only":
                     reasons.append(f"Spoken event {ev['event_id']} has no lines and is not explicit music_only")
                 continue
+            has_playable_content = True
             for l in ev_lines:
                 if l["status"] != "voiced" or not l["take_id"]:
                     reasons.append(f"Line {l['line_id']} missing voiced take (status={l['status']})")
@@ -208,6 +237,9 @@ def preflight_production_plan(
                 wav_rel = l.get("wav_rel_path")
                 if not wav_rel or not (config.state_dir / wav_rel).is_file():
                     reasons.append(f"Line {l['line_id']} WAV missing on disk: {wav_rel}")
+
+        if not has_playable_content:
+            reasons.append("DayPlan contains no playable music, voice, or verified B audio assets")
     finally:
         conn.close()
 
@@ -580,8 +612,15 @@ def _verify_broadcast_artifact(
     expected_service_date: str,
     expected_revision: str,
     strict_production_qc: bool = True,
+    tz_name: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
-    """Verify all 3 files, all 3 checksums, 48kHz stereo sample rate, duration, and silence QC."""
+    """
+    Independently verify all 3 files, all 3 checksums, 48kHz stereo sample rate,
+    decoded service-day duration (within AAC priming/padding tolerance), non-empty events,
+    finite loudness/true-peak, and prolonged silence QC.
+    """
+    import math
+
     manifest_path = rev_dir / "manifest.json"
     cues_path = rev_dir / "cues.json"
     media_path = rev_dir / "day.m4a"
@@ -600,10 +639,14 @@ def _verify_broadcast_artifact(
     if manifest.get("serviceDate") != expected_service_date or manifest.get("revision") != expected_revision:
         raise PreflightBlockedError(["Manifest serviceDate/revision mismatch"])
 
-    if strict_production_qc and manifest.get("broadcastTier") in ("audition", "demo_synth"):
+    if strict_production_qc and manifest.get("broadcastTier") != "production":
         raise PreflightBlockedError(
             [f"Cannot publish non-production broadcastTier '{manifest.get('broadcastTier')}' as live"]
         )
+
+    cues_doc = json.loads(cues_path.read_text(encoding="utf-8"))
+    if not isinstance(cues_doc.get("cues"), list):
+        raise PreflightBlockedError(["Invalid cues.json: missing 'cues' list"])
 
     probed = probe_audio(media_path)
     stream = next((s for s in probed.get("streams", []) if s.get("codec_type") == "audio"), None)
@@ -616,7 +659,40 @@ def _verify_broadcast_artifact(
     if ch != 2:
         raise PreflightBlockedError([f"Expected 2-channel stereo audio, got {ch} channels"])
 
+    probed_dur_sec = float(stream.get("duration") or probed.get("format", {}).get("duration") or 0.0)
+    probed_dur_ms = int(round(probed_dur_sec * 1000))
+
     if strict_production_qc:
+        events = manifest.get("events")
+        if not isinstance(events, list) or len(events) == 0:
+            raise PreflightBlockedError(["Production manifest has zero events"])
+
+        if expected_service_date != "evergreen":
+            eff_tz = str(manifest.get("timezone") or tz_name)
+            _, _, expected_samples = compute_service_day_bounds(expected_service_date, eff_tz)
+            expected_dur_ms = (expected_samples * 1000) // SAMPLE_RATE_48K
+            manifest_dur_ms = int(manifest.get("durationMs") or 0)
+            if abs(manifest_dur_ms - expected_dur_ms) > 250:
+                raise PreflightBlockedError(
+                    [f"Manifest durationMs {manifest_dur_ms} != expected service day {expected_dur_ms}ms"]
+                )
+            if abs(probed_dur_ms - expected_dur_ms) > 500:
+                raise PreflightBlockedError(
+                    [f"Decoded audio duration {probed_dur_ms}ms != expected service day {expected_dur_ms}ms"]
+                )
+            first_start = int(events[0].get("startMs", -1))
+            last_end = int(events[-1].get("endMs", -1))
+            if first_start != 0 or abs(last_end - expected_dur_ms) > 250:
+                raise PreflightBlockedError(
+                    [f"Manifest event bounds [{first_start}, {last_end}] do not cover [0, {expected_dur_ms}]"]
+                )
+
+        lufs, tp = measure_loudness(media_path)
+        if lufs is None or tp is None or not math.isfinite(lufs) or not math.isfinite(tp):
+            raise PreflightBlockedError([f"Invalid/non-finite loudness measurement: lufs={lufs}, tp={tp}"])
+        if tp > -1.0:
+            raise PreflightBlockedError([f"True peak {tp} dBTP exceeds production ceiling"])
+
         silences = detect_unexpected_silences(media_path, noise_db=-55.0, min_duration_sec=2.5)
         if silences:
             raise PreflightBlockedError([f"Unexpected prolonged silence detected in production master: {silences[:3]}"])
@@ -632,9 +708,9 @@ def publish_revision(
     strict_production_qc: bool = True,
 ) -> dict[str, Any]:
     """
-    Independently verify ready status, all 3 checksums, 48kHz stereo format, silence QC,
-    and transactionally switch published_days pointer (preserving prior revision in published_history).
-    On failure, existing published_days pointer is NEVER modified.
+    Independently verify ready status, all 3 checksums, 48kHz stereo format, full-day duration,
+    finite loudness, and silence QC, then transactionally switch published_days pointer
+    (preserving prior revision in published_history). On failure, existing pointer is NEVER modified.
     """
     init_db(config.db_path)
     rev_dir = config.broadcast_dir / service_date / revision
@@ -654,7 +730,11 @@ def publish_revision(
             conn.close()
 
     manifest = _verify_broadcast_artifact(
-        rev_dir, service_date, revision, strict_production_qc=strict_production_qc
+        rev_dir,
+        service_date,
+        revision,
+        strict_production_qc=strict_production_qc,
+        tz_name=config.timezone,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -756,8 +836,12 @@ def publish_revision(
     }
 
 
-def rollback_service_date(config: RadioConfig, service_date: str) -> dict[str, Any]:
-    """Atomically roll back published_days after verifying full checksums & files of prior revision."""
+def rollback_service_date(
+    config: RadioConfig,
+    service_date: str,
+    strict_production_qc: bool = True,
+) -> dict[str, Any]:
+    """Atomically roll back published_days after verifying full production QC of prior revision."""
     init_db(config.db_path)
     with db_session(config.db_path) as conn:
         prev = conn.execute(
@@ -772,7 +856,13 @@ def rollback_service_date(config: RadioConfig, service_date: str) -> dict[str, A
             raise ValueError(f"No prior revision available to roll back for {service_date}")
 
         rev_dir = config.broadcast_dir / service_date / prev["revision"]
-        _verify_broadcast_artifact(rev_dir, service_date, prev["revision"], strict_production_qc=False)
+        _verify_broadcast_artifact(
+            rev_dir,
+            service_date,
+            prev["revision"],
+            strict_production_qc=strict_production_qc,
+            tz_name=config.timezone,
+        )
 
         conn.execute(
             """
