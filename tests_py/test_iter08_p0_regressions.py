@@ -214,7 +214,14 @@ def test_iter08_p0_4_tts_reference_isolation_and_preview_never_downgrades_approv
                     )
                 ),
             )
-        return tts.import_tts_zip(cfg.db_path, cfg.exchange_dir, cfg.state_dir, first.job_id, zpath)
+        return tts.import_tts_zip(
+            cfg.db_path,
+            cfg.exchange_dir,
+            cfg.state_dir,
+            first.job_id,
+            zpath,
+            local_reviewer="test-owner" if ok else None,
+        )
 
     # Import approved production take for ref1
     res_prod = _import_take(True)

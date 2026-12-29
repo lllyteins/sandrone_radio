@@ -67,7 +67,7 @@
 - **验收回归**：离线构造单对象错误根结构响应，验证不误入 `validated`；验证合法纯音乐计划与标准 `{"slots":[...]}` 正常通过。
 
 ### T4 · 统一 TTS 本机审批资格判定
-- **状态**：`[ ] 待开始`
+- **状态**：`[x] 已完成`（回归：`tests_py/test_issue1_t4_tts_approval.py`）
 - **关联**：Issue #1 复审记录 02（已完成与待核对）
 - **代码定位**：`server/tts_exchange.py`（L392–408）、`server/production_mixer.py`（L218–240）
 - **改造内容**：
