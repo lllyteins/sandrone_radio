@@ -57,7 +57,7 @@
 - **验收回归**：复现 Issue #1 的 15 首 `late_night` 场景，确认 `strict_capacity=True` 明确拒排并报告 `late_night` 缺口。
 
 ### T3 · 修复 R4（v3 批次根结构提示词与校验失败降级阻断）
-- **状态**：`[ ] 待开始`
+- **状态**：`[x] 已完成`（回归：`tests_py/test_issue1_r4_editor_gates.py`）
 - **关联**：Issue #1 `R4`
 - **代码定位**：`server/prompts/system_v3.txt`、`server/deepseek_editor.py`（L222–236、L739–770）、`server/tts_exchange.py`（L48–79）
 - **改造内容**：
