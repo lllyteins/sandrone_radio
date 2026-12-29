@@ -76,7 +76,7 @@
 - **验收回归**：覆盖“候选未审拒渲 → 本机审批后可渲 → 跨日缓存复用 → 撤销审批后拒渲且跨日不可复用”。
 
 ### T5 · 修复 R5（统一 48 kHz 交叠混音内核、`music_only` 消空槽、B 素材混入与常青清理）
-- **状态**：`[ ] 待开始`
+- **状态**：`[x] 已完成`（回归：`tests_py/test_issue1_r5_unified_mixer.py`）
 - **关联**：Issue #1 `R5`、`M3-01`、`M3-02`
 - **代码定位**：`server/production_mixer.py`（L93、L189–197、L439–487、L896）、`server/overlap_mixer.py`、`server/scheduler.py`
 - **改造内容**：

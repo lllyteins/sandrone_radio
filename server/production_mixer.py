@@ -90,15 +90,127 @@ class PreflightResult:
 
 
 def _resolve_b_asset_path(config: RadioConfig, direction: dict[str, Any]) -> Path | None:
-    """Resolve an optional B-event (stinger/room-tone) audio file from direction or assets dir."""
+    """
+    Unified B-event (stinger / room-tone) asset resolver shared by preflight AND render:
+    1. Explicit `assetPath` / `asset_path` (absolute, or relative to assets_dir / state_dir).
+    2. Named `stinger` (e.g. "wood") -> assets_dir/{stinger_<name>,<name>}.{wav,flac,mp3,m4a}.
+    3. `intentionalRoomTone` -> assets_dir/room_tone.{wav,flac,mp3,m4a}.
+    """
+    search_roots = [config.resolved_assets_dir, config.state_dir / "assets", config.state_dir]
+
     rel = direction.get("assetPath") or direction.get("asset_path")
     if rel:
         p = Path(str(rel))
-        if not p.is_absolute():
-            p = config.state_dir / p
-        if p.is_file():
-            return p
+        if p.is_absolute():
+            return p if p.is_file() else None
+        for root in search_roots:
+            cand = root / p
+            if cand.is_file():
+                return cand
+        return None
+
+    stinger = direction.get("stinger")
+    if stinger:
+        stem = str(stinger).strip()
+        for root in search_roots[:2]:
+            for prefix in (f"stinger_{stem}", stem):
+                for ext in (".wav", ".flac", ".mp3", ".m4a"):
+                    cand = root / f"{prefix}{ext}"
+                    if cand.is_file():
+                        return cand
+
+    if direction.get("intentionalRoomTone"):
+        for root in search_roots[:2]:
+            for stem in ("room_tone", "room-tone", "workshop_room_tone"):
+                for ext in (".wav", ".flac", ".mp3", ".m4a"):
+                    cand = root / f"{stem}{ext}"
+                    if cand.is_file():
+                        return cand
+
     return None
+
+
+def _mix_pcm_s16le_overlap(voice_tail: bytes, music_head: bytes, duck_gain: float = 0.2512) -> bytes:
+    """Mix 48kHz stereo s16le voice tail with ducked music intro (sample #0 preserved)."""
+    from array import array
+
+    v = array("h")
+    m = array("h")
+    v.frombytes(voice_tail)
+    m.frombytes(music_head)
+    n = min(len(v), len(m))
+    out = array("h", [0] * n)
+    for i in range(n):
+        val = int(v[i] + m[i] * duck_gain)
+        if val > 32767:
+            val = 32767
+        elif val < -32768:
+            val = -32768
+        out[i] = val
+    return out.tobytes()
+
+
+def _apply_s_curve_gain_s16le(pcm: bytes, start_gain: float = 0.2512, end_gain: float = 1.0) -> bytes:
+    """Smoothly raise 48kHz stereo s16le gain from duck_gain back to 1.0 via S-curve."""
+    from array import array
+
+    arr = array("h")
+    arr.frombytes(pcm)
+    frames = len(arr) // 2
+    if frames <= 0:
+        return pcm
+    inv = 1.0 / max(1, frames - 1)
+    span = end_gain - start_gain
+    for f in range(frames):
+        t = f * inv
+        g = start_gain + span * (t * t * (3.0 - 2.0 * t))
+        idx = f * 2
+        lv = int(arr[idx] * g)
+        rv = int(arr[idx + 1] * g)
+        arr[idx] = 32767 if lv > 32767 else (-32768 if lv < -32768 else lv)
+        arr[idx + 1] = 32767 if rv > 32767 else (-32768 if rv < -32768 else rv)
+    return arr.tobytes()
+
+
+def _decode_full_pcm_s16le_48k_stereo(path: Path) -> bytes:
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-ar",
+        str(SAMPLE_RATE_48K),
+        "-ac",
+        "2",
+        "-f",
+        "s16le",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0 or len(res.stdout) < 4:
+        raise RuntimeError(f"FFmpeg decode failed for {path}: {res.stderr.decode('utf-8', 'ignore')[:200]}")
+    return res.stdout
+
+
+def _decode_b_asset_pcm(path: Path, target_samples: int, loop_if_short: bool = False) -> bytes:
+    raw = _decode_to_pcm_s16le_48k_stereo(path, target_samples)
+    need_bytes = target_samples * 4
+    if len(raw) >= need_bytes:
+        return raw[:need_bytes]
+    if not raw:
+        raise RuntimeError(f"B asset decoded to 0 bytes: {path}")
+    if loop_if_short:
+        chunks = []
+        rem = need_bytes
+        while rem > 0:
+            take = min(rem, len(raw))
+            chunks.append(raw[:take])
+            rem -= take
+        return b"".join(chunks)
+    return raw
 
 
 def preflight_production_plan(
@@ -460,15 +572,34 @@ def render_plan_streaming_m4a(
 
     cues_out: list[dict[str, Any]] = []
     manifest_events: list[dict[str, Any]] = []
+    mix_decisions: list[dict[str, Any]] = []
     cursor_samples = 0
 
+    # Filter out empty music_only L/P events so they NEVER emit dead silence holes!
+    active_events: list[dict[str, Any]] = []
+    for ev in events:
+        if ev["kind"] in ("L", "P"):
+            ev_lines = lines_by_event.get(ev["event_id"], [])
+            if not ev_lines:
+                mix_decisions.append(
+                    {
+                        "eventId": ev["event_id"],
+                        "kind": ev["kind"],
+                        "action": "omitted_music_only_no_silence_hole",
+                    }
+                )
+                continue
+        active_events.append(ev)
+
+    pending_overlap_voice_pcm: bytes = b""
+    pending_overlap_samples = 0
+    line_gap_samples = int(0.320 * SAMPLE_RATE_48K)
+
     try:
-        for ev in events:
+        for idx, ev in enumerate(active_events):
             ev_samples = int(ev["end_sample"]) - int(ev["start_sample"])
             if ev_samples <= 0:
                 continue
-            ev_start_ms = (cursor_samples * 1000) // SAMPLE_RATE_48K
-            ev_end_ms = ((cursor_samples + ev_samples) * 1000) // SAMPLE_RATE_48K
 
             if ev["kind"] == "M" and ev["track_id"] in tracks_by_id:
                 tr = tracks_by_id[ev["track_id"]]
@@ -476,62 +607,222 @@ def render_plan_streaming_m4a(
                 if not track_file.is_file():
                     raise FileNotFoundError(f"Missing track file during render: {track_file}")
                 pcm = _decode_to_pcm_s16le_48k_stereo(track_file, ev_samples)
-                proc.stdin.write(pcm)
+                track_samples = len(pcm) // 4
+                if track_samples <= 0:
+                    raise RuntimeError(f"Decoded 0 samples for track {track_file}")
+
+                overlap_s = min(pending_overlap_samples, track_samples // 2) if pending_overlap_voice_pcm else 0
+                if overlap_s > 0:
+                    # Flush any un-overlapped prefix of pending voice if track was shorter than expected
+                    if overlap_s < pending_overlap_samples:
+                        extra = (pending_overlap_samples - overlap_s) * 4
+                        proc.stdin.write(pending_overlap_voice_pcm[:extra])
+                        pending_overlap_voice_pcm = pending_overlap_voice_pcm[extra:]
+                    mixed_head = _mix_pcm_s16le_overlap(
+                        pending_overlap_voice_pcm[: overlap_s * 4],
+                        pcm[: overlap_s * 4],
+                        duck_gain=0.2512,
+                    )
+                    proc.stdin.write(mixed_head)
+                    rise_s = min(SAMPLE_RATE_48K, track_samples - overlap_s)
+                    if rise_s > 0:
+                        risen = _apply_s_curve_gain_s16le(
+                            pcm[overlap_s * 4 : (overlap_s + rise_s) * 4],
+                            start_gain=0.2512,
+                            end_gain=1.0,
+                        )
+                        proc.stdin.write(risen)
+                    rem_offset = (overlap_s + rise_s) * 4
+                    if rem_offset < len(pcm):
+                        proc.stdin.write(pcm[rem_offset:])
+                    audio_start_sample = cursor_samples - overlap_s
+                    foreground_start_sample = cursor_samples
+                    cursor_samples += track_samples - overlap_s
+                    pending_overlap_voice_pcm = b""
+                    pending_overlap_samples = 0
+                else:
+                    if pending_overlap_voice_pcm:
+                        proc.stdin.write(pending_overlap_voice_pcm)
+                        pending_overlap_voice_pcm = b""
+                        pending_overlap_samples = 0
+                    proc.stdin.write(pcm)
+                    audio_start_sample = cursor_samples
+                    foreground_start_sample = cursor_samples
+                    cursor_samples += track_samples
+
+                fg_start_ms = (foreground_start_sample * 1000) // SAMPLE_RATE_48K
+                audio_start_ms = (audio_start_sample * 1000) // SAMPLE_RATE_48K
+                ev_end_ms = (cursor_samples * 1000) // SAMPLE_RATE_48K
+                hh = (fg_start_ms // 3_600_000) % 24
+                mm = (fg_start_ms // 60_000) % 60
+                ss = (fg_start_ms // 1_000) % 60
+                manifest_events.append(
+                    {
+                        "id": ev["event_id"],
+                        "kind": "M",
+                        "title": ev["title"],
+                        "subtitle": ev.get("subtitle"),
+                        "stationTime": f"{hh:02d}:{mm:02d}:{ss:02d}",
+                        "startMs": fg_start_ms,
+                        "audioStartMs": audio_start_ms,
+                        "foregroundStartMs": fg_start_ms,
+                        "overlapIntroMs": (overlap_s * 1000) // SAMPLE_RATE_48K,
+                        "endMs": ev_end_ms,
+                        "credit": ev.get("subtitle"),
+                        "teaser": ev.get("teaser"),
+                        "isSpecial": bool(ev.get("is_special")),
+                        "spokenLines": [],
+                    }
+                )
+                mix_decisions.append(
+                    {
+                        "eventId": ev["event_id"],
+                        "kind": "M",
+                        "audioStartSample": audio_start_sample,
+                        "foregroundStartSample": foreground_start_sample,
+                        "overlapSamples": overlap_s,
+                    }
+                )
+            elif ev["kind"] == "B":
+                if pending_overlap_voice_pcm:
+                    proc.stdin.write(pending_overlap_voice_pcm)
+                    pending_overlap_voice_pcm = b""
+                    pending_overlap_samples = 0
+                direction = json.loads(ev.get("direction_json") or "{}")
+                b_asset = _resolve_b_asset_path(config, direction)
+                if b_asset is None:
+                    raise FileNotFoundError(f"B event {ev['event_id']} missing required audio asset")
+                b_pcm = _decode_b_asset_pcm(
+                    b_asset,
+                    ev_samples,
+                    loop_if_short=bool(direction.get("intentionalRoomTone")),
+                )
+                b_samples = len(b_pcm) // 4
+                proc.stdin.write(b_pcm)
+                ev_start_ms = (cursor_samples * 1000) // SAMPLE_RATE_48K
+                ev_end_ms = ((cursor_samples + b_samples) * 1000) // SAMPLE_RATE_48K
+                hh = (ev_start_ms // 3_600_000) % 24
+                mm = (ev_start_ms // 60_000) % 60
+                ss = (ev_start_ms // 1_000) % 60
+                manifest_events.append(
+                    {
+                        "id": ev["event_id"],
+                        "kind": "B",
+                        "title": ev["title"],
+                        "subtitle": ev.get("subtitle"),
+                        "stationTime": f"{hh:02d}:{mm:02d}:{ss:02d}",
+                        "startMs": ev_start_ms,
+                        "audioStartMs": ev_start_ms,
+                        "foregroundStartMs": ev_start_ms,
+                        "endMs": ev_end_ms,
+                        "credit": None,
+                        "teaser": ev.get("teaser"),
+                        "isSpecial": bool(ev.get("is_special")),
+                        "spokenLines": [],
+                    }
+                )
+                mix_decisions.append(
+                    {
+                        "eventId": ev["event_id"],
+                        "kind": "B",
+                        "assetFile": b_asset.name,
+                        "samples": b_samples,
+                    }
+                )
+                cursor_samples += b_samples
             else:
+                if pending_overlap_voice_pcm:
+                    proc.stdin.write(pending_overlap_voice_pcm)
+                    pending_overlap_voice_pcm = b""
+                    pending_overlap_samples = 0
+
                 ev_lines = lines_by_event.get(ev["event_id"], [])
+                speech_chunks: list[bytes] = []
                 written_samples = 0
-                for line in ev_lines:
+                ev_start_sample = cursor_samples
+                for l_i, line in enumerate(ev_lines):
                     wav_rel = line.get("wav_rel_path")
                     wav_path = (config.state_dir / wav_rel) if wav_rel else None
-                    if wav_path and wav_path.is_file():
-                        line_dur_ms = int(line.get("duration_ms") or 1200)
-                        line_samples = min(
-                            ev_samples - written_samples,
-                            (line_dur_ms * SAMPLE_RATE_48K) // 1000,
-                        )
-                        if line_samples > 0:
-                            c_start_ms = ((cursor_samples + written_samples) * 1000) // SAMPLE_RATE_48K
-                            c_end_ms = ((cursor_samples + written_samples + line_samples) * 1000) // SAMPLE_RATE_48K
-                            cues_out.append(
-                                {
-                                    "id": line["line_id"],
-                                    "eventId": ev["event_id"],
-                                    "startMs": c_start_ms,
-                                    "spokenEndMs": c_end_ms,
-                                    "hideMs": min(ev_end_ms, c_end_ms + 450),
-                                    "text": line["display_text"],
-                                }
-                            )
-                            proc.stdin.write(_decode_to_pcm_s16le_48k_stereo(wav_path, line_samples))
-                            written_samples += line_samples
-                rem = ev_samples - written_samples
-                if rem > 0:
-                    one_sec_zero = bytes(SAMPLE_RATE_48K * 4)
-                    while rem >= SAMPLE_RATE_48K:
-                        proc.stdin.write(one_sec_zero)
-                        rem -= SAMPLE_RATE_48K
-                    if rem > 0:
-                        proc.stdin.write(bytes(rem * 4))
+                    if not wav_path or not wav_path.is_file():
+                        raise FileNotFoundError(f"Missing voice WAV during render: {wav_rel}")
+                    line_pcm = _decode_full_pcm_s16le_48k_stereo(wav_path)
+                    line_samples = len(line_pcm) // 4
+                    if line_samples <= 0:
+                        continue
+                    c_start_ms = ((ev_start_sample + written_samples) * 1000) // SAMPLE_RATE_48K
+                    c_end_ms = ((ev_start_sample + written_samples + line_samples) * 1000) // SAMPLE_RATE_48K
+                    cues_out.append(
+                        {
+                            "id": line["line_id"],
+                            "eventId": ev["event_id"],
+                            "startMs": c_start_ms,
+                            "spokenEndMs": c_end_ms,
+                            "hideMs": c_end_ms + 300,
+                            "text": line["display_text"],
+                        }
+                    )
+                    speech_chunks.append(line_pcm)
+                    written_samples += line_samples
+                    if l_i < len(ev_lines) - 1:
+                        speech_chunks.append(bytes(line_gap_samples * 4))
+                        written_samples += line_gap_samples
 
-            hh = (ev_start_ms // 3_600_000) % 24
-            mm = (ev_start_ms // 60_000) % 60
-            ss = (ev_start_ms // 1_000) % 60
-            manifest_events.append(
-                {
-                    "id": ev["event_id"],
-                    "kind": ev["kind"],
-                    "title": ev["title"],
-                    "subtitle": ev.get("subtitle"),
-                    "stationTime": f"{hh:02d}:{mm:02d}:{ss:02d}",
-                    "startMs": ev_start_ms,
-                    "endMs": ev_end_ms,
-                    "credit": ev.get("subtitle") if ev["kind"] == "M" else None,
-                    "teaser": ev.get("teaser"),
-                    "isSpecial": bool(ev.get("is_special")),
-                    "spokenLines": [l["display_text"] for l in lines_by_event.get(ev["event_id"], [])],
-                }
-            )
-            cursor_samples += ev_samples
+                full_speech_pcm = b"".join(speech_chunks)
+                speech_samples = len(full_speech_pcm) // 4
+                if speech_samples <= 0:
+                    continue
+
+                # Determine safe overlap with the immediately following M event (beat-1 vocal protection!)
+                next_ev = active_events[idx + 1] if (idx + 1) < len(active_events) else None
+                overlap_s = 0
+                if next_ev and next_ev["kind"] == "M":
+                    safe_intro_ms = int(next_ev.get("overlap_intro_ms") or 0)
+                    ev_dir = json.loads(ev.get("direction_json") or "{}")
+                    req_overlap_ms = ev_dir.get("requestedOverlapMs")
+                    if safe_intro_ms > 0 and (req_overlap_ms is None or int(req_overlap_ms) > 0):
+                        eff_ms = min(
+                            safe_intro_ms,
+                            int(req_overlap_ms) if req_overlap_ms is not None else min(safe_intro_ms, 2600),
+                        )
+                        overlap_s = min((eff_ms * SAMPLE_RATE_48K) // 1000, speech_samples // 2)
+
+                if overlap_s > 0:
+                    split_byte = (speech_samples - overlap_s) * 4
+                    if split_byte > 0:
+                        proc.stdin.write(full_speech_pcm[:split_byte])
+                    pending_overlap_voice_pcm = full_speech_pcm[split_byte:]
+                    pending_overlap_samples = overlap_s
+                else:
+                    proc.stdin.write(full_speech_pcm)
+
+                ev_start_ms = (ev_start_sample * 1000) // SAMPLE_RATE_48K
+                ev_end_ms = ((ev_start_sample + speech_samples) * 1000) // SAMPLE_RATE_48K
+                hh = (ev_start_ms // 3_600_000) % 24
+                mm = (ev_start_ms // 60_000) % 60
+                ss = (ev_start_ms // 1_000) % 60
+                manifest_events.append(
+                    {
+                        "id": ev["event_id"],
+                        "kind": ev["kind"],
+                        "title": ev["title"],
+                        "subtitle": ev.get("subtitle"),
+                        "stationTime": f"{hh:02d}:{mm:02d}:{ss:02d}",
+                        "startMs": ev_start_ms,
+                        "audioStartMs": ev_start_ms,
+                        "foregroundStartMs": ev_start_ms,
+                        "endMs": ev_end_ms,
+                        "credit": None,
+                        "teaser": ev.get("teaser"),
+                        "isSpecial": bool(ev.get("is_special")),
+                        "spokenLines": [l["display_text"] for l in ev_lines],
+                    }
+                )
+                cursor_samples += speech_samples
+
+        if pending_overlap_voice_pcm:
+            proc.stdin.write(pending_overlap_voice_pcm)
+            pending_overlap_voice_pcm = b""
+            pending_overlap_samples = 0
 
         proc.stdin.close()
         stderr_out = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""
@@ -920,20 +1211,75 @@ def rollback_service_date(
         }
 
 
-def build_and_publish_evergreen(config: RadioConfig, revision: str = "r001-evergreen") -> dict[str, Any]:
-    """Explicitly build and publish an undated emergency evergreen broadcast."""
-    res = build_demo_90s_broadcast(
-        config,
+def build_and_publish_evergreen(
+    config: RadioConfig,
+    revision: str = "r001-evergreen",
+    evergreen_asset_dir: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Publish an approved, undated evergreen broadcast strictly from pre-approved evergreen assets
+    (NEVER invokes build_demo_90s_broadcast).
+    If no approved evergreen bundle exists, raises FileNotFoundError so the station stays honestly offline.
+    """
+    config.ensure_dirs()
+    init_db(config.db_path)
+    src_dir = evergreen_asset_dir or (config.resolved_assets_dir / "evergreen")
+    required = ("day.m4a", "manifest.json", "cues.json", "checksums.json")
+    if not src_dir.is_dir() or not all((src_dir / fn).is_file() for fn in required):
+        raise FileNotFoundError(
+            f"Approved undated evergreen bundle not found at {src_dir}; "
+            "refusing to substitute 90s demo broadcast (station remains offline)"
+        )
+
+    verify_broadcast_integrity(
+        src_dir,
         service_date="evergreen",
         revision=revision,
-        mode="evergreen",
+        strict_production_qc=False,
+        tz_name=config.timezone,
     )
+
+    target_parent = config.broadcast_dir / "evergreen"
+    target_parent.mkdir(parents=True, exist_ok=True)
+    target_dir = target_parent / revision
+    staging_dir = target_parent / f".staging-{revision}"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    shutil.copytree(src_dir, staging_dir)
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    staging_dir.rename(target_dir)
+
+    manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
+    duration_ms = int(manifest["durationMs"])
+    etag = str(manifest.get("etag") or f'"{sha256_file(target_dir / "day.m4a")[:24]}"')
+
+    with db_session(config.db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO published_days (
+                service_date, revision, mode, timezone, day_start_ms, duration_ms,
+                media_rel_path, manifest_rel_path, cues_rel_path, etag, published_at
+            ) VALUES ('evergreen', ?, 'evergreen', ?, 0, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                revision,
+                config.timezone,
+                duration_ms,
+                f"evergreen/{revision}/day.m4a",
+                f"evergreen/{revision}/manifest.json",
+                f"evergreen/{revision}/cues.json",
+                etag,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
     return {
         "serviceDate": "evergreen",
-        "revision": res.revision,
+        "revision": revision,
         "mode": "evergreen",
-        "durationMs": res.duration_ms,
-        "mediaPath": str(res.media_path),
+        "durationMs": duration_ms,
+        "mediaPath": str(target_dir / "day.m4a"),
     }
 
 
