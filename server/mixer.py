@@ -277,8 +277,16 @@ def build_demo_90s_broadcast(
             voice_l[s0 + k] += vl[k] * 0.85
             voice_r[s0 + k] += vr[k] * 0.85
 
-    # Sum layers cleanly into continuous 48k stereo PCM staging WAV
-    staging_dir = config.work_dir / f"staging-{svc_date}-{revision}"
+    # Stage on the SAME filesystem as broadcast_dir so atomic rename never crosses filesystems
+    target_parent = config.broadcast_dir / svc_date
+    target_parent.mkdir(parents=True, exist_ok=True)
+    target_dir = target_parent / revision
+    if target_dir.exists():
+        raise FileExistsError(
+            f"Immutable revision already exists at {target_dir}; allocate a new revision ID instead of overwriting"
+        )
+
+    staging_dir = target_parent / f".staging-{revision}"
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -321,19 +329,17 @@ def build_demo_90s_broadcast(
     ]
     res = subprocess.run(encode_cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
+        shutil.rmtree(staging_dir, ignore_errors=True)
         raise RuntimeError(f"FFmpeg encode failed: {res.stderr}")
 
-    # Remove intermediate PCM WAV from staging before publishing
     pcm_wav.unlink(missing_ok=True)
 
-    # Verify encoded M4A with ffprobe & loudnorm measurement
     probed = probe_audio(m4a_staging)
     actual_dur_ms = int(round(float(probed["format"]["duration"]) * 1000))
     lufs, tp = measure_loudness(m4a_staging)
     m4a_hash = sha256_file(m4a_staging)
     etag = f'"{m4a_hash[:24]}"'
 
-    # Write cues.json (relative ms from programme start)
     cues_payload = {
         "serviceDate": svc_date,
         "revision": revision,
@@ -344,7 +350,6 @@ def build_demo_90s_broadcast(
         json.dumps(cues_payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    # Write manifest.json (contains events with spokenLines attached for past-card projection)
     events_with_lines = []
     for ev in DEMO_90S_EVENTS:
         ev_copy = dict(ev)
@@ -356,6 +361,7 @@ def build_demo_90s_broadcast(
         "serviceDate": svc_date,
         "revision": revision,
         "mode": mode,
+        "broadcastTier": "demo_synth",
         "timezone": config.timezone,
         "dayStartMs": day_start_ms,
         "durationMs": actual_dur_ms,
@@ -381,12 +387,7 @@ def build_demo_90s_broadcast(
         json.dumps(checksums, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    # Atomic publish into immutable broadcast/{serviceDate}/{revision}/
-    target_parent = config.broadcast_dir / svc_date
-    target_parent.mkdir(parents=True, exist_ok=True)
-    target_dir = target_parent / revision
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
+    # Atomic same-filesystem rename into immutable broadcast/{serviceDate}/{revision}/
     staging_dir.rename(target_dir)
 
     now_iso = datetime.now(timezone.utc).isoformat()

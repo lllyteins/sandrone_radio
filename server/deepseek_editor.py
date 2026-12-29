@@ -14,15 +14,62 @@ from typing import Any, Callable
 import httpx
 
 from .db import db_session, init_db
+from .scheduler import SAMPLE_RATE_48K, daypart_for_minute
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 SYSTEM_PROMPT_V1_PATH = PROMPTS_DIR / "system_v1.txt"
+SYSTEM_PROMPT_V2_PATH = PROMPTS_DIR / "system_v2.txt"
 
 ALLOWED_SLOT_KEYS = {"slotId", "decision", "trackId", "teaser", "lines", "direction", "factIds", "memory"}
 ALLOWED_LINE_KEYS = {"displayText", "ttsText"}
 BANNED_CLICHES = ("各位听众大家好", "接下来让我们", "亲爱的听众朋友", "欢迎收听本台直播")
 STAGE_DIRECTION_RE = re.compile(r"[\[\]〔〕【】]|（[^）]{1,12}）|\(\d+[:：]\d+\)")
 TIMESTAMP_RE = re.compile(r"\b\d{1,2}:\d{2}(:\d{2})?\b")
+
+DAYPART_ACTIVITY_CONTEXT: dict[str, dict[str, Any]] = {
+    "dawn": {
+        "activityBefore": "刚烧开第一壶热水，顺手看了一眼窗台温度计",
+        "location": "工坊茶水台与窗边",
+        "visibleProps": ["茶壶", "温度计", "昨晚留下的唱片"],
+        "storyBeat": "清晨开机，声音轻，先让房间醒过来",
+    },
+    "morning": {
+        "activityBefore": "整理昨晚摊在桌上的图纸和铜尺",
+        "location": "工坊长桌",
+        "visibleProps": ["铜尺", "旧图纸", "苦咖啡杯"],
+        "storyBeat": "上午干活间隙，简短开麦",
+    },
+    "noon": {
+        "activityBefore": "刚停下手头的校准，泡了一壶热茶配点心",
+        "location": "炉边小茶几",
+        "visibleProps": ["茶杯", "点心碟", "装订旧笔记"],
+        "storyBeat": "午间歇脚，从刚听过的乐器细节聊开",
+    },
+    "afternoon": {
+        "activityBefore": "从排练厅或材料铺带回一卷新纸和两颗零件",
+        "location": "工坊书架旁",
+        "visibleProps": ["纸卷", "工具盒", "唱机"],
+        "storyBeat": "午后连播间隙的轻闲观察",
+    },
+    "evening": {
+        "activityBefore": "刚从外面工坊和街角钟表铺回来，外套还带着凉气",
+        "location": "工坊炉边扶手椅",
+        "visibleProps": ["旧笔记", "茶杯与杯碟", "暖炉火光"],
+        "storyBeat": "傍晚归来，带进一件刚路过时多看了一眼的细节",
+    },
+    "night": {
+        "activityBefore": "翻看另一头寄来的旧放映带或手边唱片封套",
+        "location": "工坊炉边扶手椅",
+        "visibleProps": ["放映带盒", "黑胶封套", "瓷杯"],
+        "storyBeat": "入夜闲谈，可自然回收傍晚的某一件小事",
+    },
+    "late_night": {
+        "activityBefore": "把桌上的工具收齐，只留一盏暖光和炉火",
+        "location": "工坊炉边",
+        "visibleProps": ["摊开的笔记", "暖炉余烬", "收音机"],
+        "storyBeat": "深夜少说，留白给听众与长曲，不催睡",
+    },
+}
 
 
 def compute_script_hash(tts_text: str) -> str:
@@ -35,6 +82,10 @@ def _count_han_and_chars(text: str) -> int:
 
 def load_system_prompt_v1() -> str:
     return SYSTEM_PROMPT_V1_PATH.read_text(encoding="utf-8").strip()
+
+
+def load_system_prompt_v2() -> str:
+    return SYSTEM_PROMPT_V2_PATH.read_text(encoding="utf-8").strip()
 
 
 @dataclass
@@ -63,10 +114,7 @@ def load_deepseek_config() -> DeepSeekConfig:
     )
 
 
-def validate_slot_output(
-    slot_out: Any,
-    spec: dict[str, Any],
-) -> list[str]:
+def validate_slot_output(slot_out: Any, spec: dict[str, Any]) -> list[str]:
     """Programmatic hard validation of a single model slot output."""
     errors: list[str] = []
     if not isinstance(slot_out, dict):
@@ -147,10 +195,6 @@ def validate_batch_response(
     raw_content: str,
     slot_specs: list[dict[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
-    """
-    Validate raw JSON response against exact slot set.
-    Returns (valid_slots_by_id, errors_by_slot_id).
-    """
     spec_map = {s["slotId"]: s for s in slot_specs}
     if not raw_content or not raw_content.strip():
         return {}, {sid: ["blank model content"] for sid in spec_map}
@@ -194,45 +238,81 @@ def fixture_provider_call(
     user_payload: dict[str, Any],
     _retry_feedback: dict[str, list[str]] | None = None,
 ) -> tuple[str, str]:
-    """Deterministic zero-key fixture provider for offline tests and NAS dry-runs."""
+    """
+    Deterministic offline TEST STUB provider (clearly tagged fixtureStub=True, NOT production copy).
+    Generates distinct daypart-aware lines so offline pipeline & blind-time tests can verify
+    morning / noon / evening / night differentiation without API keys.
+    """
+    daypart_templates: dict[str, list[tuple[str, str, str]]] = {
+        "dawn": [
+            ("第一壶水刚烧开，杯口还冒着白气。", "先放一首音色没那么高的，慢慢听。", "第一壶水刚烧开"),
+            ("昨晚忘收的乐谱角微微卷了起来。", "我拿黄铜镇纸压住，接着播下一段。", "乐谱角压了镇纸"),
+        ],
+        "morning": [
+            ("把昨夜的铜尺擦干净放回槽里，手边总算清静了。", "干活间隙，让这段琴声走一遍。", "擦净铜尺"),
+            ("刚把待核的零件清单划掉两行。", "剩下的等这首放完再接着算。", "划掉两行清单"),
+        ],
+        "noon": [
+            ("午间歇一会儿，热茶配两块不甜的酥饼正好。", "你手边要是正忙，听下面那几个低音就好。", "午间茶歇"),
+            ("把桌面往左挪出半掌空位，刚好放下茶碟。", "这首节奏稳，适合慢慢翻两页。", "桌面腾出半掌空位"),
+        ],
+        "afternoon": [
+            ("刚才去街口材料铺拿了一卷图纸，顺路看了会儿橱窗。", "先听曲子，纸卷等会再拆。", "材料铺带回纸卷"),
+            ("午后的光线斜斜落在桌角，正好照见唱针灰尘。", "吹干净了，下一段可以起。", "清掉唱针灰尘"),
+        ],
+        "evening": [
+            ("刚才从工坊回来，街角钟表铺的玻璃上还剩一小块橘色的天。", "往左挪半步就看不见了，退回来又有。", "钟表铺玻璃上的橘色余晖"),
+            ("外套上还带着外面傍晚的凉气，先坐回炉边暖一暖。", "这一首留给收工回来的路。", "傍晚归来回炉边"),
+        ],
+        "night": [
+            ("把白天顺手带回的两颗螺丝收进抽屉，法洁欧别再翻出来了。", "今晚这首的左手和声很耐听。", "两颗螺丝收进抽屉"),
+            ("刚重翻了另一头寄来的旧放映带封套，里头夹了张手写便签。", "先听完这段再接着看。", "放映带盒里的便签"),
+        ],
+        "late_night": [
+            ("这首有点长，正好。你手上那一页可以慢慢看完。", "炉火还稳，先不急着收尾。", "留给深夜长曲"),
+            ("桌上的工具都归位了，只留这一盏小灯。", "接下来的两段交给乐器自己走。", "工具归位只留小灯"),
+        ],
+    }
+
     slots_out = []
     for idx, spec in enumerate(user_payload["slots"]):
+        dp = spec.get("daypart") or user_payload.get("daypart", "night")
         next_track = spec.get("nextTrack") or {}
         prev_track = spec.get("prevTrack") or {}
         track_id = next_track.get("id") or prev_track.get("id")
-        title = next_track.get("title") or prev_track.get("title") or "下一段音乐"
-        dp = user_payload.get("daypart", "night")
-        if dp == "overnight" and idx % 2 == 1:
+        bank = daypart_templates.get(dp, daypart_templates["night"])
+        l1, l2, mem = bank[(int(spec.get("localMinute", 0)) + idx) % len(bank)]
+
+        if dp == "late_night" and idx % 2 == 1:
             slots_out.append(
                 {
                     "slotId": spec["slotId"],
                     "decision": "music_only",
                     "trackId": track_id,
-                    "teaser": "炉火轻响，留给音乐。",
+                    "teaser": "深夜留白给音乐。",
                     "lines": [],
-                    "direction": {"transition": "clean"},
+                    "direction": {"transition": "clean", "fixtureStub": True},
                     "factIds": [],
                     "memory": "",
                 }
             )
         else:
-            line1 = f"刚才把尺子放回抽屉，顺手校了一下唱机转速。"
-            line2 = f"接着听《{title}》，中间留一点空气。"
             slots_out.append(
                 {
                     "slotId": spec["slotId"],
                     "decision": "speak",
                     "trackId": track_id,
-                    "teaser": f"整理桌面间隙，接着听《{title}》。",
+                    "teaser": mem,
                     "lines": [
-                        {"displayText": line1, "ttsText": line1},
-                        {"displayText": line2, "ttsText": line2},
+                        {"displayText": l1, "ttsText": l1},
+                        {"displayText": l2, "ttsText": l2},
                     ],
                     "direction": {
-                        "transition": "under_last_line" if spec.get("safeIntroMs", 0) >= 2000 else "clean"
+                        "transition": "under_last_line" if int(spec.get("safeIntroMs", 0)) >= 2000 else "clean",
+                        "fixtureStub": True,
                     },
                     "factIds": [],
-                    "memory": f"校对唱机后接入《{title}》",
+                    "memory": mem,
                 }
             )
     return json.dumps({"slots": slots_out}, ensure_ascii=False), "stop"
@@ -244,11 +324,6 @@ def deepseek_http_call(
     user_payload: dict[str, Any],
     retry_feedback: dict[str, list[str]] | None = None,
 ) -> tuple[str, str]:
-    """
-    Real DeepSeek API client (only invoked when DEEPSEEK_PROVIDER=deepseek and key is configured).
-    Follows https://api-docs.deepseek.com/zh-cn/guides/json_mode with thinking disabled,
-    bounded jittered backoff on 429/5xx honoring Retry-After, and hard stop on 401/402.
-    """
     if not cfg.api_key:
         raise RuntimeError("DEEPSEEK_API_KEY is not configured")
 
@@ -319,11 +394,39 @@ class ScriptGenerationReport:
     service_date: str
     revision: str
     provider: str
+    prompt_version: str
     total_slots: int
+    skipped_already_voiced_slots: int
     spoken_slots: int
     degraded_to_music_only: int
     total_lines: int
     retried_slots: int
+    batches_count: int
+
+
+def _group_slots_without_crossing_daypart(
+    slot_specs: list[dict[str, Any]],
+    max_batch_size: int = 6,
+) -> list[list[dict[str, Any]]]:
+    """
+    Group slots into batches that NEVER cross a daypart boundary or a 60-minute scene window.
+    """
+    batches: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for spec in slot_specs:
+        if not current:
+            current.append(spec)
+            continue
+        same_dp = current[0]["daypart"] == spec["daypart"]
+        within_hour = (int(spec["localMinute"]) - int(current[0]["localMinute"])) < 60
+        if same_dp and within_hour and len(current) < max_batch_size:
+            current.append(spec)
+        else:
+            batches.append(current)
+            current = [spec]
+    if current:
+        batches.append(current)
+    return batches
 
 
 def generate_scripts_for_day_plan(
@@ -334,14 +437,15 @@ def generate_scripts_for_day_plan(
     batch_size: int = 6,
 ) -> ScriptGenerationReport:
     """
-    Generate & validate radio scripts for all speech events (L/P) in a frozen day_plan.
-    - Default provider is 'fixture' (zero API calls).
-    - Schema failures retry ONLY the failed slots once with concrete error feedback;
-      persistent failures degrade cleanly to 'music_only'.
+    Generate & validate time-aware radio scripts using system_v2:
+    - Batches strictly within a single daypart & <= 60-minute window (NEVER crosses dayparts).
+    - Reads safeIntroMs strictly from frozen plan_events.overlap_intro_ms (NEVER tracks table).
+    - Populates avoidOpenings across batches & prior days; passes all 26 independent per-slot fields.
+    - NEVER deletes already-voiced plan_lines or overwrites plan_events.budget_json on rerun!
     """
     init_db(db_path)
     cfg = load_deepseek_config()
-    system_prompt = load_system_prompt_v1()
+    system_prompt = load_system_prompt_v2()
 
     if provider_fn is None:
         if cfg.provider == "deepseek":
@@ -366,32 +470,86 @@ def generate_scripts_for_day_plan(
         ]
         tracks_by_id = {
             r["id"]: dict(r)
-            for r in conn.execute("SELECT id, title, artist, intro_safe_ms FROM tracks").fetchall()
+            for r in conn.execute("SELECT id, title, artist FROM tracks").fetchall()
         }
         facts = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM calendar_facts WHERE date_start <= ? AND date_end >= ? AND spoiler_level = 'safe'",
+                "SELECT * FROM calendar_facts WHERE date_start <= ? AND date_end >= ? AND spoiler_level != 'blocked'",
                 (service_date, service_date),
             ).fetchall()
         ]
         allowed_fact_ids = [f["id"] for f in facts]
 
-        # Build slot specs strictly from frozen plan + neighbor tracks (minimal fields only)
+        # Identify events that already have voiced lines so reruns NEVER wipe them!
+        voiced_event_ids = {
+            r["event_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT event_id FROM plan_lines WHERE service_date = ? AND revision = ? AND status = 'voiced'",
+                (service_date, revision),
+            ).fetchall()
+        }
+
+        # Seed avoidOpenings from recent past days' first lines
+        past_openings = [
+            str(r["display_text"])[:10]
+            for r in conn.execute(
+                """
+                SELECT display_text FROM plan_lines
+                WHERE service_date < ? AND seq = 1
+                ORDER BY service_date DESC, line_id DESC LIMIT 12
+                """,
+                (service_date,),
+            ).fetchall()
+        ]
+
         slot_specs: list[dict[str, Any]] = []
+        skipped_voiced = 0
         for idx, ev in enumerate(events):
             if ev["kind"] not in ("L", "P"):
                 continue
+            if ev["event_id"] in voiced_event_ids:
+                skipped_voiced += 1
+                continue
+
             prev_m = next((events[j] for j in range(idx - 1, -1, -1) if events[j]["kind"] == "M"), None)
             next_m = next((events[j] for j in range(idx + 1, len(events)) if events[j]["kind"] == "M"), None)
             prev_t = tracks_by_id.get(prev_m["track_id"]) if prev_m and prev_m["track_id"] else None
             next_t = tracks_by_id.get(next_m["track_id"]) if next_m and next_m["track_id"] else None
-            direction = json.loads(ev["direction_json"] or "{}")
+
+            # Read frozen budget_json (never overwritten by model direction)
+            budget = json.loads(ev.get("budget_json") or "{}")
+            local_minute = int(
+                budget.get("localMinute", ((int(ev["start_sample"]) // SAMPLE_RATE_48K) // 60) % 1440)
+            )
+            hh, mm = divmod(local_minute, 60)
+            planned_local_time = str(budget.get("plannedLocalTime") or f"{hh:02d}:{mm:02d}")
+            dp = str(budget.get("daypart") or ev.get("daypart") or daypart_for_minute(local_minute))
+            ctx = DAYPART_ACTIVITY_CONTEXT.get(dp, DAYPART_ACTIVITY_CONTEXT["night"])
+
+            # STRICT: read safeIntroMs from frozen next_m.overlap_intro_ms, NEVER from tracks table!
+            frozen_safe_intro_ms = int(next_m["overlap_intro_ms"]) if next_m else 0
 
             slot_specs.append(
                 {
                     "slotId": ev["event_id"],
-                    "daypart": ev["daypart"],
+                    "serviceDate": service_date,
+                    "timezone": plan["timezone"],
+                    "plannedLocalTime": planned_local_time,
+                    "localMinute": local_minute,
+                    "daypart": dp,
+                    "greetingAllowed": bool(budget.get("greetingAllowed", False)),
+                    "exactTimeAllowed": bool(budget.get("exactTimeAllowed", False)),
+                    "toleranceMs": int(budget.get("toleranceMs", 300_000)),
+                    "kind": ev["kind"],
+                    "storyBeat": ctx["storyBeat"],
+                    "activityBefore": ctx["activityBefore"],
+                    "location": ctx["location"],
+                    "visibleProps": list(ctx["visibleProps"]),
+                    "continuityState": {},
+                    "openThreads": [],
+                    "avoidOpenings": [],
+                    "recentlyUsedImages": [],
                     "prevTrack": (
                         {"id": prev_t["id"], "title": prev_t["title"], "artist": prev_t["artist"]}
                         if prev_t
@@ -402,13 +560,17 @@ def generate_scripts_for_day_plan(
                         if next_t
                         else None
                     ),
-                    "safeIntroMs": int(next_t["intro_safe_ms"]) if next_t else 0,
-                    "maxHan": int(direction.get("maxHan", 110)),
-                    "maxLines": int(direction.get("maxLines", 5)),
-                    "targetSpeechMs": int(direction.get("targetSpeechMs", 24_000)),
+                    "verifiedMusicDetails": [f["content"] for f in facts if f["category"] == "music"],
+                    "safeIntroMs": frozen_safe_intro_ms,
                     "allowedFactIds": allowed_fact_ids,
+                    "maxHan": int(budget.get("maxHan", 110)),
+                    "maxLines": int(budget.get("maxLines", 5)),
+                    "targetSpeechMs": int(budget.get("targetSpeechMs", 24_000)),
                 }
             )
+
+        batches = _group_slots_without_crossing_daypart(slot_specs, max_batch_size=batch_size)
+        queue: list[list[dict[str, Any]]] = list(batches)
 
         spoken_slots = 0
         degraded = 0
@@ -416,41 +578,50 @@ def generate_scripts_for_day_plan(
         total_lines = 0
         previous_summary = ""
         memories: list[str] = []
-
-        # Process in small batches (splits batch automatically if finish_reason == 'length')
-        queue: list[list[dict[str, Any]]] = [
-            slot_specs[i : i + batch_size] for i in range(0, len(slot_specs), batch_size)
-        ]
-
+        avoid_openings: list[str] = list(past_openings)
+        recent_images: list[str] = []
         resolved: dict[str, dict[str, Any]] = {}
+        batches_executed = 0
+
         while queue:
             batch = queue.pop(0)
             if not batch:
                 continue
+            batches_executed += 1
+
+            # Inject up-to-date continuity, openThreads, avoidOpenings, recentlyUsedImages per slot
+            enriched_batch = []
+            for spec in batch:
+                s_copy = dict(spec)
+                s_copy["openThreads"] = memories[-3:]
+                s_copy["avoidOpenings"] = avoid_openings[-8:]
+                s_copy["recentlyUsedImages"] = recent_images[-6:]
+                s_copy["continuityState"] = {"previousSummary": previous_summary}
+                enriched_batch.append(s_copy)
+
             payload = {
                 "serviceDate": service_date,
                 "timezone": plan["timezone"],
-                "daypart": batch[0]["daypart"],
+                "daypart": enriched_batch[0]["daypart"],
                 "holidayFacts": [f for f in facts if f["category"] == "holiday"],
                 "loreFacts": [f for f in facts if f["category"] == "lore"],
                 "musicFacts": [f for f in facts if f["category"] == "music"],
                 "previousSummary": previous_summary,
-                "avoidOpenings": [],
-                "slots": batch,
+                "avoidOpenings": avoid_openings[-8:],
+                "slots": enriched_batch,
             }
 
             raw, finish_reason = provider_fn(system_prompt, payload, None)
-            if finish_reason == "length" and len(batch) > 1:
-                mid = len(batch) // 2
-                queue.insert(0, batch[mid:])
-                queue.insert(0, batch[:mid])
+            if finish_reason == "length" and len(enriched_batch) > 1:
+                mid = len(enriched_batch) // 2
+                queue.insert(0, enriched_batch[mid:])
+                queue.insert(0, enriched_batch[:mid])
                 continue
 
-            valid_map, err_map = validate_batch_response(raw, batch)
+            valid_map, err_map = validate_batch_response(raw, enriched_batch)
             resolved.update(valid_map)
 
-            # Retry ONLY failed slots once with concrete error feedback
-            failed_specs = [s for s in batch if s["slotId"] not in valid_map]
+            failed_specs = [s for s in enriched_batch if s["slotId"] not in valid_map]
             if failed_specs:
                 retried_slots += len(failed_specs)
                 retry_payload = {**payload, "slots": failed_specs}
@@ -458,7 +629,6 @@ def generate_scripts_for_day_plan(
                 valid_map2, _ = validate_batch_response(raw2, failed_specs)
                 resolved.update(valid_map2)
 
-                # Persistent failures degrade cleanly to music_only
                 for s in failed_specs:
                     if s["slotId"] not in resolved:
                         degraded += 1
@@ -473,24 +643,34 @@ def generate_scripts_for_day_plan(
                             "memory": "",
                         }
 
-            for s in batch:
-                mem = resolved[s["slotId"]].get("memory")
+            for s in enriched_batch:
+                out = resolved[s["slotId"]]
+                mem = out.get("memory")
                 if mem:
                     memories.append(str(mem))
+                out_lines = out.get("lines") or []
+                if out_lines:
+                    opening = str(out_lines[0].get("displayText") or "").strip()[:8]
+                    if opening:
+                        avoid_openings.append(opening)
+                    full_txt = "".join(str(x.get("displayText") or "") for x in out_lines)
+                    for img_word in ("黄昏", "窗", "风", "茶杯", "钟表铺", "炉火"):
+                        if img_word in full_txt:
+                            recent_images.append(img_word)
             previous_summary = "；".join(memories[-4:])
 
-        # Persist validated events & lines
-        conn.execute(
-            "DELETE FROM plan_lines WHERE service_date = ? AND revision = ?",
-            (service_date, revision),
-        )
-
+        # Persist ONLY newly generated (non-voiced) events; NEVER delete already-voiced lines or budget_json!
         for spec in slot_specs:
             sid = spec["slotId"]
             out = resolved[sid]
             lines = out.get("lines") or []
             if out["decision"] == "speak" and lines:
                 spoken_slots += 1
+
+            conn.execute(
+                "DELETE FROM plan_lines WHERE service_date = ? AND revision = ? AND event_id = ? AND status != 'voiced'",
+                (service_date, revision, sid),
+            )
             conn.execute(
                 """
                 UPDATE plan_events
@@ -531,11 +711,14 @@ def generate_scripts_for_day_plan(
         service_date=service_date,
         revision=revision,
         provider=cfg.provider,
+        prompt_version="system_v2",
         total_slots=len(slot_specs),
+        skipped_already_voiced_slots=skipped_voiced,
         spoken_slots=spoken_slots,
         degraded_to_music_only=degraded,
         total_lines=total_lines,
         retried_slots=retried_slots,
+        batches_count=batches_executed,
     )
 
 

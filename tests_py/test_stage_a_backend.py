@@ -29,7 +29,8 @@ def test_stage_a_vertical_slice_scan_mix_range_and_sync(tmp_path: Path):
     cfg.ensure_dirs()
 
     # Before publishing: /healthz is 200, /readyz is 503, /api/v1/now is offline
-    fixed_clock = {"ms": 1_767_020_000_000}
+    # 2026-12-29 17:36:00 Asia/Shanghai
+    fixed_clock = {"ms": 1_798_536_960_000}
     app = create_app(cfg, clock_fn=lambda: fixed_clock["ms"])
     client = TestClient(app)
 
@@ -37,11 +38,11 @@ def test_stage_a_vertical_slice_scan_mix_range_and_sync(tmp_path: Path):
     assert client.get("/readyz").status_code == 503
     assert client.get("/api/v1/now").json()["mode"] == "offline"
 
-    # 1. Generate synthetic test music & scan
-    ensure_demo_source_assets(cfg.music_dir, cfg.work_dir)
-    scan_summary = scan_music_library(cfg.music_dir, cfg.db_path)
-    assert scan_summary.scanned == 2
-    assert scan_summary.playable == 2
+    # 1. Generate synthetic test music into isolated work/fixtures (never writing to /music:ro) & scan
+    assets = ensure_demo_source_assets(None, cfg.work_dir)
+    scan_summary = scan_music_library(assets["fixtures_dir"], cfg.db_path)
+    assert scan_summary.scanned == 5
+    assert scan_summary.playable == 5
     assert scan_summary.unplayable == 0
 
     # 2. Mix 90s real-audio M4A with audible ducking & loudnorm

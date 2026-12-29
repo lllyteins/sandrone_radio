@@ -1,0 +1,4 @@
+rel_path,weight,banned,favorite,allowed_dayparts,holiday_tags,mood,is_vocal,energy,bpm,source_work,intro_safe_ms
+01_safe_intro_felt.wav,1.3,false,true,"dawn,morning,noon,afternoon,evening,night,late_night","",calm,false,0.35,68,"Fixture Felt Piano",4000
+02_immediate_lead_vocal.wav,1.0,false,false,"morning,noon,afternoon,evening","",bright,true,0.65,92,"Fixture Vocal Lead",0
+03_pure_instrumental_waltz.wav,1.2,false,false,"dawn,morning,noon,afternoon,evening,night,late_night","winter",warm,false,0.45,78,"Fixture Waltz",2500

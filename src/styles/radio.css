@@ -1888,3 +1888,38 @@ input:focus-visible,
   align-items: center;
   text-decoration: none;
 }
+
+/* ========================
+   Iter 06: Debug Audition Strip & Master Mute Button
+   ======================== */
+
+.debug-audition-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-inner);
+  background: rgba(25, 22, 24, 0.88);
+  border: 1px solid var(--panel-border-soft);
+  font-size: 12px;
+}
+
+.debug-audition-bar__label {
+  color: var(--gold-hairline);
+  font-size: 11px;
+  margin-right: 2px;
+}
+
+.volume-mute-btn {
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.volume-mute-btn[aria-pressed='true'] {
+  color: var(--accent-amber);
+}

@@ -12,12 +12,16 @@ from zoneinfo import ZoneInfo
 from .db import db_session, init_db
 
 SAMPLE_RATE_48K = 48_000
-POLICY_VERSION = "v1.0"
+POLICY_VERSION = "v2.0"
 
 RECORDING_COOLDOWN_MS = 24 * 3600 * 1000
 WORK_COOLDOWN_MS = 8 * 3600 * 1000
 ARTIST_COOLDOWN_MS = 45 * 60 * 1000
 MAX_HOLIDAY_SHARE = 0.25
+
+
+class UnschedulableDaypartError(ValueError):
+    """Raised when a daypart has zero compliant tracks (never falls back to daypart-forbidden tracks)."""
 
 
 def compute_service_day_bounds(service_date: str, tz_name: str = "Asia/Shanghai") -> tuple[int, int, int]:
@@ -27,8 +31,6 @@ def compute_service_day_bounds(service_date: str, tz_name: str = "Asia/Shanghai"
     """
     tz = ZoneInfo(tz_name)
     d0 = datetime.strptime(service_date, "%Y-%m-%d").replace(tzinfo=tz)
-    d1 = (d0 + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    # Re-localize next calendar day cleanly for DST-aware timezones
     next_date = (datetime.strptime(service_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
     d1 = datetime.strptime(next_date, "%Y-%m-%d").replace(tzinfo=tz)
     start_ms = int(d0.timestamp() * 1000)
@@ -38,25 +40,54 @@ def compute_service_day_bounds(service_date: str, tz_name: str = "Asia/Shanghai"
     return start_ms, end_ms, duration_samples
 
 
-def daypart_for_hour(hour: int) -> str:
-    if 0 <= hour < 6:
-        return "overnight"
-    if 6 <= hour < 10:
+def daypart_for_minute(local_minute: int) -> str:
+    """
+    7 configurable dayparts (minutes from local midnight):
+    - dawn (清晨): 05:30–08:00 (330–480)
+    - morning (上午): 08:00–11:30 (480–690)
+    - noon (午间): 11:30–14:00 (690–840)
+    - afternoon (午后): 14:00–17:00 (840–1020)
+    - evening (傍晚): 17:00–19:30 (1020–1170)
+    - night (入夜): 19:30–22:30 (1170–1350)
+    - late_night (深夜): 22:30–05:30 (1350–1440, 0–330)
+    """
+    m = local_minute % 1440
+    if 330 <= m < 480:
+        return "dawn"
+    if 480 <= m < 690:
         return "morning"
-    if 10 <= hour < 17:
-        return "daytime"
-    if 17 <= hour < 22:
+    if 690 <= m < 840:
+        return "noon"
+    if 840 <= m < 1020:
+        return "afternoon"
+    if 1020 <= m < 1170:
         return "evening"
+    if 1170 <= m < 1350:
+        return "night"
     return "late_night"
 
 
-# Target music-tracks-per-talk cadence & speech duration bounds by daypart
+def _daypart_matches(allowed_dayparts: list[str], dp: str) -> bool:
+    if not allowed_dayparts:
+        return True
+    if dp in allowed_dayparts:
+        return True
+    # Legacy alias compatibility
+    if dp == "late_night" and "overnight" in allowed_dayparts:
+        return True
+    if dp in ("noon", "afternoon") and "daytime" in allowed_dayparts:
+        return True
+    return False
+
+
 DAYPART_SPEECH_RULES: dict[str, dict[str, Any]] = {
-    "overnight": {"songs_between_talk": 4, "speech_sec": 18, "max_han": 65, "max_lines": 3, "special_chance": 0.0},
-    "morning": {"songs_between_talk": 2, "speech_sec": 24, "max_han": 95, "max_lines": 4, "special_chance": 0.0},
-    "daytime": {"songs_between_talk": 3, "speech_sec": 28, "max_han": 115, "max_lines": 5, "special_chance": 0.0},
-    "evening": {"songs_between_talk": 2, "speech_sec": 34, "max_han": 140, "max_lines": 6, "special_chance": 0.12},
-    "late_night": {"songs_between_talk": 2, "speech_sec": 26, "max_han": 110, "max_lines": 5, "special_chance": 0.08},
+    "dawn": {"songs_between_talk": 3, "speech_sec": 22, "max_han": 85, "max_lines": 4, "special_chance": 0.0, "label": "清晨"},
+    "morning": {"songs_between_talk": 2, "speech_sec": 24, "max_han": 95, "max_lines": 4, "special_chance": 0.0, "label": "上午"},
+    "noon": {"songs_between_talk": 3, "speech_sec": 24, "max_han": 95, "max_lines": 4, "special_chance": 0.0, "label": "午间"},
+    "afternoon": {"songs_between_talk": 3, "speech_sec": 28, "max_han": 110, "max_lines": 5, "special_chance": 0.05, "label": "午后"},
+    "evening": {"songs_between_talk": 2, "speech_sec": 32, "max_han": 135, "max_lines": 6, "special_chance": 0.12, "label": "傍晚"},
+    "night": {"songs_between_talk": 2, "speech_sec": 30, "max_han": 125, "max_lines": 5, "special_chance": 0.10, "label": "入夜"},
+    "late_night": {"songs_between_talk": 4, "speech_sec": 20, "max_han": 75, "max_lines": 3, "special_chance": 0.05, "label": "深夜"},
 }
 
 
@@ -85,6 +116,32 @@ def _sample_weighted(rng: random.Random, scored: list[tuple[dict[str, Any], floa
     return scored[-1][0]
 
 
+def _load_pool_candidates(conn, pool_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT
+            t.id, t.recording_key, t.work_key, t.rel_path, t.content_hash,
+            t.duration_samples_48k, t.title, t.artist,
+            pm.weight, pm.banned, pm.favorite, pm.allowed_dayparts_json,
+            pm.holiday_tags_json, pm.mood, pm.is_vocal, pm.energy, pm.bpm,
+            pm.source_work, pm.intro_safe_ms
+        FROM pool_members pm
+        JOIN tracks t ON t.id = pm.track_id
+        WHERE pm.pool_id = ? AND t.playable = 1 AND pm.banned = 0 AND t.duration_samples_48k > 0
+        ORDER BY t.id ASC
+        """,
+        (pool_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["allowed_dayparts"] = json.loads(d["allowed_dayparts_json"] or "[]")
+        d["holiday_tags"] = json.loads(d["holiday_tags_json"] or "[]")
+        d["effective_intro_safe_ms"] = 0 if d["is_vocal"] else int(d["intro_safe_ms"] or 0)
+        out.append(d)
+    return out
+
+
 def generate_day_plan(
     db_path: Path,
     channel_id: str,
@@ -97,42 +154,30 @@ def generate_day_plan(
     holiday_tag: str | None = None,
 ) -> DayPlanResult:
     """
-    Deterministically schedule a full local service day (exact 86,400,000ms = 4,147,200,000 samples in Shanghai)
-    with zero gaps, zero overlaps, cross-midnight cooldowns, holiday share cap, graceful relaxation logging,
-    and tail reconciliation without truncating any music track.
-    Pre-planning NEVER writes to play_history.
+    Deterministically schedule a full local service day across 7 dayparts.
+    - STRICT daypart compliance: NEVER falls back to tracks forbidden in the current daypart!
+      If the primary pool lacks compliant tracks for a daypart, checks approved is_emergency=1
+      evergreen pools; if still none, raises UnschedulableDaypartError.
+    - Freezes pool snapshot, effective intro_safe_ms (0 for vocals), and per-slot local time
+      into budget_json so editorial scriptwriting never reads stale track defaults.
+    - Pre-planning NEVER writes to play_history.
     """
     init_db(db_path)
-    day_start_ms, day_end_ms, target_samples = compute_service_day_bounds(service_date, tz_name)
+    day_start_ms, _day_end_ms, target_samples = compute_service_day_bounds(service_date, tz_name)
 
     with db_session(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT
-                t.id, t.recording_key, t.work_key, t.rel_path, t.content_hash,
-                t.duration_samples_48k, t.title, t.artist,
-                pm.weight, pm.banned, pm.favorite, pm.allowed_dayparts_json,
-                pm.holiday_tags_json, pm.mood, pm.is_vocal, pm.energy, pm.bpm,
-                pm.source_work, pm.intro_safe_ms
-            FROM pool_members pm
-            JOIN tracks t ON t.id = pm.track_id
-            WHERE pm.pool_id = ? AND t.playable = 1 AND pm.banned = 0 AND t.duration_samples_48k > 0
-            ORDER BY t.id ASC
-            """,
-            (pool_id,),
-        ).fetchall()
-
-        if not rows:
+        candidates = _load_pool_candidates(conn, pool_id)
+        if not candidates:
             raise ValueError(f"Pool '{pool_id}' has no playable unbanned tracks")
 
-        candidates: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            d["allowed_dayparts"] = json.loads(d["allowed_dayparts_json"] or "[]")
-            d["holiday_tags"] = json.loads(d["holiday_tags_json"] or "[]")
-            candidates.append(d)
+        # Load any approved emergency pool as compliant fallback ONLY when primary pool lacks a daypart
+        emergency_pools = conn.execute(
+            "SELECT id FROM pools WHERE is_emergency = 1 AND is_active = 1 ORDER BY id ASC"
+        ).fetchall()
+        emergency_candidates: list[dict[str, Any]] = []
+        for ep in emergency_pools:
+            emergency_candidates.extend(_load_pool_candidates(conn, ep["id"]))
 
-        # Load recent 24h play history strictly before day_start_ms (cross-midnight cooldown)
         hist_rows = conn.execute(
             """
             SELECT recording_key, work_key, artist, played_at_ms
@@ -152,8 +197,11 @@ def generate_day_plan(
             last_work_ms[wk] = max(last_work_ms.get(wk, -10**15), ts)
             last_artist_ms[art] = max(last_artist_ms.get(art, -10**15), ts)
 
-        # Freeze pool snapshot hash for deterministic seeding
-        snapshot_sig = "|".join(f"{c['id']}:{c['content_hash']}:{c['weight']}" for c in candidates)
+        # Freeze full candidate snapshot (order, dayparts, intro_safe_ms, vocal flags)
+        snapshot_sig = "|".join(
+            f"{c['id']}:{c['content_hash']}:{c['weight']}:{c['effective_intro_safe_ms']}:{','.join(c['allowed_dayparts'])}"
+            for c in candidates
+        )
         pool_hash = hashlib.sha256(snapshot_sig.encode("utf-8")).hexdigest()[:16]
         seed_input = f"{channel_id}|{service_date}|{pool_hash}|{POLICY_VERSION}"
         seed = hashlib.sha256(seed_input.encode("utf-8")).hexdigest()
@@ -173,23 +221,31 @@ def generate_day_plan(
         used_speech_sec = 0
         songs_since_talk = 0
         last_energy = 0.4
+        last_speech_daypart: str | None = None
 
-        min_track_samples = min(c["duration_samples_48k"] for c in candidates)
-        stinger_samples = 6 * SAMPLE_RATE_48K  # 6.0s stinger
+        all_possible = candidates + emergency_candidates
+        min_track_samples = min(c["duration_samples_48k"] for c in all_possible)
+        stinger_samples = 6 * SAMPLE_RATE_48K
 
-        # Main scheduling loop leaving clean room for tail reconciliation
+        # Spread speech budget evenly across the day instead of spending it all right after midnight
         while target_samples - cursor_samples >= min_track_samples + stinger_samples:
+            cursor_sec = cursor_samples // SAMPLE_RATE_48K
             cursor_ms = day_start_ms + (cursor_samples * 1000) // SAMPLE_RATE_48K
-            hour = int(((cursor_samples // SAMPLE_RATE_48K) // 3600) % 24)
-            dp = daypart_for_hour(hour)
+            local_minute = int((cursor_sec // 60) % 1440)
+            hh, mm = divmod(local_minute, 60)
+            planned_local_time = f"{hh:02d}:{mm:02d}"
+            dp = daypart_for_minute(local_minute)
             rules = DAYPART_SPEECH_RULES[dp]
             remaining_samples = target_samples - cursor_samples
 
-            # Decide whether to place a talk/special card before next music track
+            # Proportional budget pacing so late evening still has speech budget!
+            day_progress = cursor_samples / max(1, target_samples)
+            allowed_so_far_sec = int(speech_budget_sec * min(1.0, day_progress + 0.12))
+
             can_speak = (
                 music_count > 0
                 and songs_since_talk >= rules["songs_between_talk"]
-                and used_speech_sec + rules["speech_sec"] <= speech_budget_sec
+                and used_speech_sec + rules["speech_sec"] <= min(speech_budget_sec, allowed_so_far_sec)
                 and remaining_samples > (rules["speech_sec"] * SAMPLE_RATE_48K + min_track_samples + stinger_samples)
             )
             if can_speak:
@@ -202,56 +258,82 @@ def generate_day_plan(
                 songs_since_talk = 0
                 ev_kind = "P" if is_special else "L"
                 ev_id = f"D{service_date.replace('-', '')}-{revision}-{seq:04d}"
+
+                # Greeting allowed only on daypart transition, top/half hour, or after >= 3 tracks
+                greeting_allowed = (last_speech_daypart != dp) or (mm in (0, 1, 29, 30, 31))
+                exact_time_allowed = mm in (0, 30)
+                last_speech_daypart = dp
+
+                budget_meta = {
+                    "plannedLocalTime": planned_local_time,
+                    "localMinute": local_minute,
+                    "daypart": dp,
+                    "greetingAllowed": greeting_allowed,
+                    "exactTimeAllowed": exact_time_allowed,
+                    "toleranceMs": 45_000 if exact_time_allowed else 300_000,
+                    "maxHan": 220 if is_special else rules["max_han"],
+                    "maxLines": 10 if is_special else rules["max_lines"],
+                    "targetSpeechMs": dur_sec * 1000,
+                }
                 events.append(
                     {
                         "event_id": ev_id,
                         "seq": seq,
                         "kind": ev_kind,
                         "daypart": dp,
-                        "title": "炉边茶会手记" if is_special else f"{dp} 串词",
+                        "title": "炉边茶会手记" if is_special else f"{rules['label']} · 口播",
                         "subtitle": "特别栏目" if is_special else "口播",
                         "track_id": None,
                         "start_sample": cursor_samples,
                         "end_sample": cursor_samples + dur_samples,
                         "overlap_intro_ms": 0,
                         "teaser": None,
-                        "direction": {
-                            "maxHan": 220 if is_special else rules["max_han"],
-                            "maxLines": 10 if is_special else rules["max_lines"],
-                            "targetSpeechMs": dur_sec * 1000,
-                        },
+                        "budget": budget_meta,
+                        "direction": {},
                         "is_special": 1 if is_special else 0,
                     }
                 )
                 cursor_samples += dur_samples
                 continue
 
-            # Select next music track that fits cleanly without truncation
+            # STRICT daypart filter: NEVER fall back to tracks forbidden in `dp`!
             fitting = [
                 c
                 for c in candidates
                 if c["duration_samples_48k"] <= remaining_samples
-                and (not c["allowed_dayparts"] or dp in c["allowed_dayparts"])
+                and _daypart_matches(c["allowed_dayparts"], dp)
             ]
+            if not fitting and emergency_candidates:
+                fitting = [
+                    c
+                    for c in emergency_candidates
+                    if c["duration_samples_48k"] <= remaining_samples
+                    and _daypart_matches(c["allowed_dayparts"], dp)
+                ]
+                if fitting:
+                    relaxations.append({"seq": seq + 1, "daypart": dp, "reason": "used_approved_emergency_pool"})
+
             if not fitting:
-                fitting = [c for c in candidates if c["duration_samples_48k"] <= remaining_samples]
-            if not fitting:
+                # Check if any track in this daypart exists at all vs just tail room
+                daypart_any = [c for c in candidates + emergency_candidates if _daypart_matches(c["allowed_dayparts"], dp)]
+                if not daypart_any:
+                    raise UnschedulableDaypartError(
+                        f"No compliant tracks allowed in daypart '{dp}' (refusing to violate allowed_dayparts)"
+                    )
                 break
 
-            # Enforce holiday cap (<= 25%)
             allow_holiday = holiday_tag is not None and (
                 music_count < 4 or (holiday_music_count / max(1, music_count)) < MAX_HOLIDAY_SHARE
             )
 
-            # Apply strict cooldowns with graceful relaxation ladder
             selected_pool: list[dict[str, Any]] = []
             relax_step = None
             for level, (check_rec, check_work, check_art) in enumerate(
                 [
                     (True, True, True),
-                    (True, True, False),   # 1. relax artist
-                    (True, False, False),  # 2. relax work
-                    (False, False, False), # 3. relax recording
+                    (True, True, False),
+                    (True, False, False),
+                    (False, False, False),
                 ]
             ):
                 filtered = []
@@ -278,7 +360,6 @@ def generate_day_plan(
             if relax_step:
                 relaxations.append({"seq": seq + 1, "offsetMs": (cursor_samples * 1000) // SAMPLE_RATE_48K, "reason": relax_step})
 
-            # Score by weight, favorite, energy smoothness, and holiday boost
             scored: list[tuple[dict[str, Any], float]] = []
             for c in selected_pool:
                 w = float(c["weight"])
@@ -315,16 +396,16 @@ def generate_day_plan(
                     "track_id": chosen["id"],
                     "start_sample": cursor_samples,
                     "end_sample": cursor_samples + dur_samples,
-                    "overlap_intro_ms": 0 if chosen["is_vocal"] else int(chosen["intro_safe_ms"] or 0),
+                    "overlap_intro_ms": chosen["effective_intro_safe_ms"],
                     "teaser": None,
+                    "budget": {"plannedLocalTime": planned_local_time, "localMinute": local_minute, "daypart": dp},
                     "direction": {"isVocal": bool(chosen["is_vocal"])},
                     "is_special": 0,
                 }
             )
             cursor_samples += dur_samples
 
-        # Tail reconciliation: fit a closing stinger (6s) if room, then fill exact remaining samples
-        # with loopable workshop room tone (no truncated songs!)
+        # Tail reconciliation: NEVER violate daypart constraints in the tail either!
         remaining = target_samples - cursor_samples
         if remaining >= stinger_samples:
             seq += 1
@@ -342,6 +423,7 @@ def generate_day_plan(
                     "end_sample": cursor_samples + stinger_samples,
                     "overlap_intro_ms": 0,
                     "teaser": None,
+                    "budget": {"plannedLocalTime": "23:59", "localMinute": 1439, "daypart": "late_night"},
                     "direction": {"stinger": "wood"},
                     "is_special": 0,
                 }
@@ -350,9 +432,13 @@ def generate_day_plan(
             remaining = target_samples - cursor_samples
 
         if remaining > 0:
-            # Try one last full fitting track before room-tone seal
             tail_fit = sorted(
-                [c for c in candidates if c["duration_samples_48k"] <= remaining],
+                [
+                    c
+                    for c in candidates + emergency_candidates
+                    if c["duration_samples_48k"] <= remaining
+                    and _daypart_matches(c["allowed_dayparts"], "late_night")
+                ],
                 key=lambda x: x["duration_samples_48k"],
                 reverse=True,
             )
@@ -373,9 +459,10 @@ def generate_day_plan(
                         "track_id": chosen["id"],
                         "start_sample": cursor_samples,
                         "end_sample": cursor_samples + dur_samples,
-                        "overlap_intro_ms": 0,
+                        "overlap_intro_ms": chosen["effective_intro_safe_ms"],
                         "teaser": None,
-                        "direction": {"tailReconciled": True},
+                        "budget": {"plannedLocalTime": "23:59", "localMinute": 1439, "daypart": "late_night"},
+                        "direction": {"tailReconciled": True, "isVocal": bool(chosen["is_vocal"])},
                         "is_special": 0,
                     }
                 )
@@ -398,6 +485,7 @@ def generate_day_plan(
                     "end_sample": target_samples,
                     "overlap_intro_ms": 0,
                     "teaser": "炉火轻响，等待次日零点。",
+                    "budget": {"plannedLocalTime": "23:59", "localMinute": 1439, "daypart": "late_night"},
                     "direction": {"intentionalRoomTone": True},
                     "is_special": 0,
                 }
@@ -438,6 +526,7 @@ def generate_day_plan(
                         "musicEvents": music_count,
                         "speechEvents": speech_count,
                         "estimatedSpeechSec": used_speech_sec,
+                        "poolSnapshotHash": pool_hash,
                     },
                     ensure_ascii=False,
                 ),
@@ -455,8 +544,8 @@ def generate_day_plan(
                 INSERT INTO plan_events (
                     event_id, service_date, revision, seq, kind, daypart, title, subtitle,
                     track_id, start_sample, end_sample, overlap_intro_ms, teaser,
-                    direction_json, is_special
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    budget_json, direction_json, is_special
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ev["event_id"],
@@ -472,6 +561,7 @@ def generate_day_plan(
                     ev["end_sample"],
                     ev["overlap_intro_ms"],
                     ev["teaser"],
+                    json.dumps(ev["budget"], ensure_ascii=False),
                     json.dumps(ev["direction"], ensure_ascii=False),
                     ev["is_special"],
                 ),

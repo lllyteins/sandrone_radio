@@ -36,7 +36,8 @@ def _load_active_published(config: RadioConfig, clock_ms: int) -> dict[str, Any]
         ).fetchone()
         if row:
             return dict(row)
-        # Missing today's broadcast -> switch cleanly to undated evergreen emergency programme
+        # Missing today's broadcast -> switch ONLY to approved undated evergreen emergency programme.
+        # NEVER pick an arbitrary latest row (which could prematurely air tomorrow's pre-published day!).
         evergreen = conn.execute(
             "SELECT * FROM published_days WHERE service_date = 'evergreen' OR mode = 'evergreen' ORDER BY published_at DESC LIMIT 1"
         ).fetchone()
@@ -44,11 +45,7 @@ def _load_active_published(config: RadioConfig, clock_ms: int) -> dict[str, Any]
             d = dict(evergreen)
             d["mode"] = "evergreen"
             return d
-        # Stage A local test fallback
-        latest = conn.execute(
-            "SELECT * FROM published_days ORDER BY published_at DESC LIMIT 1"
-        ).fetchone()
-        return dict(latest) if latest else None
+        return None
     finally:
         conn.close()
 

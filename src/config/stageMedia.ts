@@ -1,19 +1,18 @@
 /**
- * Stage media asset configuration for Sandrone Radio (CH 0713).
+ * Stage media asset manifest for Sandrone Radio (CH 0713).
  *
- * All URLs are intentionally empty (`null`) in Phase 1 so the app renders
- * the self-drawn CSS/SVG winter workshop with ZERO missing-asset network requests.
- *
- * When the final visual assets are ready, place them under `public/radio/`:
- *   - public/radio/sandrone-workshop-desktop.webp      (1920x1080)
- *   - public/radio/sandrone-workshop-mobile.webp       (1080x1920)
- *   - public/radio/sandrone-workshop-desktop-loop.mp4  (1280x720, 9.625s)
- *   - public/radio/sandrone-workshop-mobile-loop.mp4   (720x1280, 8.75s)
- *
- * Then set the corresponding paths below (e.g. '/radio/sandrone-workshop-desktop.webp').
+ * Audio policy (Iter 06):
+ * - audioMode: 'muted' | 'embedded_foley' | 'embedded_scene'
+ * - Current 10s debug MP4 loops stay `audioMode: 'muted'` on `/` until human-ear audited
+ *   via `/demo`'s isolated video-audio audition controls.
+ * - `includesFireAudio`: if true, disables separate Bus-3 fireplace ambience to avoid double fire.
  */
 
+export type StageAudioMode = 'muted' | 'embedded_foley' | 'embedded_scene';
+
 export interface StageMediaVariant {
+  version: string;
+  aspect: '16:9' | '9:16';
   posterUrl: string | null;
   videoUrl: string | null;
   expectedPosterSize: { width: number; height: number };
@@ -21,6 +20,12 @@ export interface StageMediaVariant {
   expectedVideoDurationSec: number;
   /** CSS object-position focal anchor to preserve face & hands */
   objectPosition: string;
+  /** Embedded MP4 audio classification */
+  audioMode: StageAudioMode;
+  /** True if the video track already contains continuous fireplace sound */
+  includesFireAudio: boolean;
+  /** Default relative gain (0..1) when embedded audio is enabled by user gesture */
+  gain: number;
 }
 
 export interface StageMediaConfig {
@@ -30,19 +35,29 @@ export interface StageMediaConfig {
 
 export const STAGE_MEDIA_CONFIG: StageMediaConfig = {
   desktop: {
+    version: 'debug-10s-v1',
+    aspect: '16:9',
     posterUrl: '/radio/sandrone-workshop-desktop.webp',
     videoUrl: '/radio/sandrone-workshop-desktop-loop.mp4',
     expectedPosterSize: { width: 1920, height: 1080 },
     expectedVideoSize: { width: 1280, height: 720 },
     expectedVideoDurationSec: 10.027,
     objectPosition: '53% 44%',
+    audioMode: 'muted',
+    includesFireAudio: false,
+    gain: 0.72,
   },
   mobile: {
+    version: 'debug-10s-v1',
+    aspect: '9:16',
     posterUrl: '/radio/sandrone-workshop-mobile.webp',
     videoUrl: '/radio/sandrone-workshop-mobile-loop.mp4',
     expectedPosterSize: { width: 1080, height: 1920 },
     expectedVideoSize: { width: 720, height: 1280 },
     expectedVideoDurationSec: 10.027,
     objectPosition: '50% 46%',
+    audioMode: 'muted',
+    includesFireAudio: false,
+    gain: 0.72,
   },
 };

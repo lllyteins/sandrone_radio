@@ -80,19 +80,28 @@ def render_plan_streaming_m4a(
     revision: str,
     min_free_mb: int = 512,
     max_events_limit: int | None = None,
+    source_root: Path | None = None,
+    broadcast_tier: str = "production",
 ) -> RenderPlanResult:
     """
     Stream-render a scheduled day_plan directly into a single continuous 48kHz stereo PCM pipe ->
     single-pass AAC-LC 48k stereo 160kbps M4A (+faststart, loudnorm -16 LUFS / TP <= -1.2 dBTP).
-    - Never holds full-day PCM in RAM (streams event-by-event with sample-exact boundaries).
-    - No per-chunk fade-outs or independent AAC concatenation.
-    - Enforces disk-space watermark before starting.
-    - Stages atomically and updates day_plans.status = 'ready'.
+    - Stages on the SAME filesystem as broadcast_dir and refuses overwriting existing immutable revisions.
+    - Reads real selected track files from source_root (default config.music_dir, read-only) and validated WAVs.
     """
     check_disk_watermark(config.work_dir, min_free_mb=min_free_mb)
     check_disk_watermark(config.broadcast_dir, min_free_mb=min_free_mb)
     init_db(config.db_path)
 
+    target_parent = config.broadcast_dir / service_date
+    target_parent.mkdir(parents=True, exist_ok=True)
+    target_dir = target_parent / revision
+    if target_dir.exists():
+        raise FileExistsError(
+            f"Immutable revision already exists at {target_dir}; allocate a new revision ID instead of overwriting"
+        )
+
+    music_root = source_root or config.music_dir
     t0 = time.monotonic()
     with db_session(config.db_path) as conn:
         plan = conn.execute(
@@ -135,7 +144,7 @@ def render_plan_streaming_m4a(
             (datetime.now(timezone.utc).isoformat(), service_date, revision),
         )
 
-    staging_dir = config.work_dir / f"staging-{service_date}-{revision}"
+    staging_dir = target_parent / f".staging-{revision}"
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -188,7 +197,7 @@ def render_plan_streaming_m4a(
 
             if ev["kind"] == "M" and ev["track_id"] in tracks_by_id:
                 tr = tracks_by_id[ev["track_id"]]
-                track_file = config.music_dir / tr["rel_path"]
+                track_file = music_root / tr["rel_path"]
                 if track_file.is_file():
                     pcm = _decode_to_pcm_s16le_48k_stereo(track_file, ev_samples)
                 else:
@@ -285,6 +294,7 @@ def render_plan_streaming_m4a(
                 "serviceDate": service_date,
                 "revision": revision,
                 "mode": "live",
+                "broadcastTier": broadcast_tier,
                 "timezone": config.timezone,
                 "dayStartMs": day_start_ms,
                 "durationMs": actual_dur_ms,
@@ -315,12 +325,7 @@ def render_plan_streaming_m4a(
         encoding="utf-8",
     )
 
-    # Atomic rename into immutable broadcast/{serviceDate}/{revision}/
-    target_parent = config.broadcast_dir / service_date
-    target_parent.mkdir(parents=True, exist_ok=True)
-    target_dir = target_parent / revision
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
+    # Atomic same-filesystem rename into immutable broadcast/{serviceDate}/{revision}/
     staging_dir.rename(target_dir)
 
     with db_session(config.db_path) as conn:

@@ -63,7 +63,10 @@ CREATE TABLE IF NOT EXISTS calendar_facts (
     date_start TEXT NOT NULL,
     date_end TEXT NOT NULL,
     tz TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    region TEXT NOT NULL DEFAULT 'global',
     category TEXT NOT NULL,
+    fact_tier TEXT NOT NULL DEFAULT 'station_calendar',
+    character_relations TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL,
     source TEXT NOT NULL,
     verified_at TEXT NOT NULL,
@@ -102,6 +105,7 @@ CREATE TABLE IF NOT EXISTS plan_events (
     end_sample INTEGER NOT NULL,
     overlap_intro_ms INTEGER NOT NULL DEFAULT 0,
     teaser TEXT,
+    budget_json TEXT NOT NULL DEFAULT '{}',
     direction_json TEXT NOT NULL DEFAULT '{}',
     memory_note TEXT,
     fact_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -216,10 +220,20 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
 def init_db(db_path: Path) -> None:
     conn = connect_db(db_path)
     try:
         conn.executescript(SCHEMA_SQL)
+        _ensure_column(conn, "plan_events", "budget_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "calendar_facts", "region", "TEXT NOT NULL DEFAULT 'global'")
+        _ensure_column(conn, "calendar_facts", "fact_tier", "TEXT NOT NULL DEFAULT 'station_calendar'")
+        _ensure_column(conn, "calendar_facts", "character_relations", "TEXT NOT NULL DEFAULT ''")
         conn.commit()
     finally:
         conn.close()
