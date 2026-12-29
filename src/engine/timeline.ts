@@ -10,16 +10,17 @@ import type {
 
 /**
  * Compute current programme clock in milliseconds from an anchor.
- * Pure formula: clock = baseMs + (nowPerfMs - anchorPerfMs) * speed
- * Clamped to [0, durationMs].
+ * Pure formula: clock = baseMs + max(0, nowPerfMs - anchorPerfMs) * speed
+ * Guards against stale RAF frames where nowPerfMs < anchorPerfMs so time never regresses.
  */
 export function computeClockMs(
   anchor: ClockAnchor,
   nowPerfMs: number,
   durationMs: number
 ): number {
+  const elapsed = Math.max(0, nowPerfMs - anchor.anchorPerfMs);
   const raw = anchor.isPlaying
-    ? anchor.baseMs + (nowPerfMs - anchor.anchorPerfMs) * anchor.speed
+    ? anchor.baseMs + elapsed * anchor.speed
     : anchor.baseMs;
   if (raw <= 0) return 0;
   if (raw >= durationMs) return durationMs;
@@ -68,7 +69,7 @@ export function formatStationClock(
 }
 
 /**
- * Format duration in ms to M:SS or HH:MM:SS.
+ * Format duration in ms to MM:SS or H:MM:SS.
  */
 export function formatDurationMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -82,8 +83,9 @@ export function formatDurationMs(ms: number): string {
 }
 
 /**
- * Locate active event using half-open interval [startMs, endMs).
- * When timeMs >= durationMs (ended), returns null for currentEvent and index = events.length.
+ * Binary search active event using half-open interval [startMs, endMs).
+ * Assumes events are sorted ascending by startMs and non-overlapping.
+ * When timeMs >= durationMs (ended), returns events.length.
  */
 export function findCurrentEventIndex(
   events: ProgrammeEvent[],
@@ -94,34 +96,68 @@ export function findCurrentEventIndex(
     return events.length;
   }
   const t = Math.max(0, timeMs);
-  for (let i = 0; i < events.length; i += 1) {
-    const ev = events[i];
-    if (t >= ev.startMs && t < ev.endMs) {
-      return i;
+  let lo = 0;
+  let hi = events.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const ev = events[mid];
+    if (t < ev.startMs) {
+      hi = mid - 1;
+    } else if (t >= ev.endMs) {
+      lo = mid + 1;
+    } else {
+      return mid;
     }
   }
   return -1;
 }
 
 /**
- * Find active caption cue using half-open interval [startMs, hideMs).
- * At end of programme (timeMs >= durationMs), captions are always cleared.
+ * Binary search active caption cue using half-open interval [startMs, hideMs).
+ * Assumes captions are sorted ascending by startMs and non-overlapping.
  */
 export function findActiveCaption(
   captions: CaptionCue[],
   timeMs: number,
   durationMs: number
 ): CaptionCue | null {
-  if (timeMs < 0 || timeMs >= durationMs) {
+  if (timeMs < 0 || timeMs >= durationMs || captions.length === 0) {
     return null;
   }
-  for (let i = 0; i < captions.length; i += 1) {
-    const c = captions[i];
-    if (timeMs >= c.startMs && timeMs < c.hideMs) {
+  let lo = 0;
+  let hi = captions.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const c = captions[mid];
+    if (timeMs < c.startMs) {
+      hi = mid - 1;
+    } else if (timeMs >= c.hideMs) {
+      lo = mid + 1;
+    } else {
       return c;
     }
   }
   return null;
+}
+
+/**
+ * Binary search the startMs of the first caption strictly after timeMs.
+ */
+export function findNextCaptionStartMs(
+  captions: CaptionCue[],
+  timeMs: number
+): number | null {
+  let lo = 0;
+  let hi = captions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (captions[mid].startMs <= timeMs) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < captions.length ? captions[lo].startMs : null;
 }
 
 /**
@@ -132,10 +168,18 @@ export function findActiveSoundCues(
   timeMs: number,
   durationMs: number
 ): SoundCue[] {
-  if (timeMs < 0 || timeMs >= durationMs) {
+  if (timeMs < 0 || timeMs >= durationMs || soundCues.length === 0) {
     return [];
   }
-  return soundCues.filter((cue) => timeMs >= cue.startMs && timeMs < cue.endMs);
+  const active: SoundCue[] = [];
+  for (let i = 0; i < soundCues.length; i += 1) {
+    const cue = soundCues[i];
+    if (cue.startMs > timeMs) break;
+    if (timeMs < cue.endMs) {
+      active.push(cue);
+    }
+  }
+  return active;
 }
 
 /**
@@ -192,16 +236,21 @@ export function computeTimelineSnapshot(
 }
 
 /**
- * Find next segment boundary strictly greater than timeMs (with tiny tolerance).
+ * Find the first segment boundary strictly greater than timeMs (no +50ms skip).
  */
 export function findNextSegmentMs(dataset: ProgrammeDataset, timeMs: number): number {
-  const threshold = timeMs + 50;
-  for (const boundary of dataset.segmentBoundariesMs) {
-    if (boundary > threshold) {
-      return boundary;
+  const boundaries = dataset.segmentBoundariesMs;
+  let lo = 0;
+  let hi = boundaries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (boundaries[mid] <= timeMs) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
   }
-  return dataset.durationMs;
+  return lo < boundaries.length ? boundaries[lo] : dataset.durationMs;
 }
 
 /**

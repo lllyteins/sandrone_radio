@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { STAGE_MEDIA_CONFIG } from '../config/stageMedia';
 
 interface StageProps {
@@ -19,29 +19,46 @@ interface StageProps {
  * video once ready, pauses when tab is hidden, respects reduced-motion and saveData,
  * and falls back cleanly to the static room on error.
  */
-export function Stage({ isPortrait, isPureView, onExitPureView }: StageProps) {
+function computeAllowVideo(): boolean {
+  if (typeof window === 'undefined') return false;
+  const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  const saveData = Boolean(conn?.saveData);
+  return !prefersReduced && !saveData;
+}
+
+function StageInner({ isPortrait, isPureView, onExitPureView }: StageProps) {
   const variant = isPortrait ? STAGE_MEDIA_CONFIG.mobile : STAGE_MEDIA_CONFIG.desktop;
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const activePosterUrlRef = useRef(variant.posterUrl);
+  const activeVideoUrlRef = useRef(variant.videoUrl);
+  activePosterUrlRef.current = variant.posterUrl;
+  activeVideoUrlRef.current = variant.videoUrl;
+
   const [videoReady, setVideoReady] = useState(false);
-  const [mediaFailed, setMediaFailed] = useState(false);
-  const [allowVideo, setAllowVideo] = useState(true);
+  const [posterFailed, setPosterFailed] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [allowVideo, setAllowVideo] = useState<boolean>(() => computeAllowVideo());
 
   useEffect(() => {
     setVideoReady(false);
-    setMediaFailed(false);
+    setPosterFailed(false);
+    setVideoFailed(false);
   }, [variant.posterUrl, variant.videoUrl]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-    const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
-    const saveData = Boolean(conn?.saveData);
-    setAllowVideo(!prefersReduced && !saveData);
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = () => setAllowVideo(computeAllowVideo());
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
   }, []);
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !variant.videoUrl || !allowVideo || mediaFailed) return;
+    if (!video) return;
+    video.muted = true;
+    if (!variant.videoUrl || !allowVideo || videoFailed) return;
 
     const handleVisibility = () => {
       if (document.hidden) {
@@ -55,10 +72,10 @@ export function Stage({ isPortrait, isPureView, onExitPureView }: StageProps) {
 
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [variant.videoUrl, allowVideo, mediaFailed]);
+  }, [variant.videoUrl, allowVideo, videoFailed]);
 
-  const hasPoster = Boolean(variant.posterUrl) && !mediaFailed;
-  const hasVideo = Boolean(variant.videoUrl) && allowVideo && !mediaFailed;
+  const hasPoster = Boolean(variant.posterUrl) && !posterFailed;
+  const hasVideo = Boolean(variant.videoUrl) && allowVideo && !videoFailed;
 
   return (
     <div
@@ -70,8 +87,9 @@ export function Stage({ isPortrait, isPureView, onExitPureView }: StageProps) {
       onKeyDown={
         isPureView
           ? (e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
+              if (e.key === 'Enter' || e.key === ' ' || e.code === 'Space') {
                 e.preventDefault();
+                e.stopPropagation();
                 onExitPureView();
               }
             }
@@ -426,7 +444,9 @@ export function Stage({ isPortrait, isPureView, onExitPureView }: StageProps) {
           src={variant.posterUrl}
           alt="至冬·炉边工坊"
           style={{ objectPosition: variant.objectPosition }}
-          onError={() => setMediaFailed(true)}
+          onError={() => {
+            if (activePosterUrlRef.current === variant.posterUrl) setPosterFailed(true);
+          }}
         />
       )}
 
@@ -443,8 +463,15 @@ export function Stage({ isPortrait, isPureView, onExitPureView }: StageProps) {
           playsInline
           autoPlay
           preload="metadata"
-          onCanPlay={() => setVideoReady(true)}
-          onError={() => setMediaFailed(true)}
+          onLoadedData={() => {
+            if (activeVideoUrlRef.current === variant.videoUrl) setVideoReady(true);
+          }}
+          onCanPlay={() => {
+            if (activeVideoUrlRef.current === variant.videoUrl) setVideoReady(true);
+          }}
+          onError={() => {
+            if (activeVideoUrlRef.current === variant.videoUrl) setVideoFailed(true);
+          }}
         />
       )}
 
@@ -459,3 +486,5 @@ export function Stage({ isPortrait, isPureView, onExitPureView }: StageProps) {
     </div>
   );
 }
+
+export const Stage = memo(StageInner);

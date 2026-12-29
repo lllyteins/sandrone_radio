@@ -20,10 +20,10 @@ export interface SpeakCallbacks {
   onError?: (reason: string) => void;
 }
 
+export type SpeechSessionOwner = 'manual' | 'follow' | null;
+
 /**
- * Independent SpeechAdapter interface so Web Speech API can be tested
- * deterministically with a FakeSpeechAdapter and later swapped for
- * an authorized offline character voice engine.
+ * Independent SpeechAdapter interface (debug / demo only — never initialized in live radio).
  */
 export interface SpeechAdapter {
   getAvailability(): SpeechAvailability;
@@ -57,11 +57,6 @@ export function selectLocalMandarinVoice(voices: SpeechVoiceInfo[]): SpeechVoice
   return zhCnExact ?? localZhCn[0];
 }
 
-/**
- * Browser Web Speech API adapter.
- * Handles missing API, initially empty getVoices(), voiceschanged events,
- * and lack of local zh-CN voice without throwing.
- */
 export class BrowserSpeechAdapter implements SpeechAdapter {
   private synth: SpeechSynthesis | null;
   private voices: SpeechSynthesisVoice[] = [];
@@ -222,18 +217,16 @@ export class BrowserSpeechAdapter implements SpeechAdapter {
 }
 
 /**
- * Controller that coordinates follow-reading against the programme clock:
- * - Never drives the programme clock.
- * - Only speaks spoken dialogue CaptionCues (never teasers, titles, or SFX).
- * - Only runs at 1x speed (2x is subtitles-only).
- * - Deduplicates by cueId.
- * - Uses a monotonic generation counter to ignore stale onstart/onend callbacks.
- * - Cancels late speech if the clock has moved past the cue's hideMs or next cue window.
- * - Clears queue on pause / seek / mute / mode switch / end / document hidden; never replays missed cues.
+ * Controller coordinating manual one-line test speech and 1x follow-reading:
+ * - Tracks session owner ('manual' | 'follow' | null) so follow-read ticks NEVER cancel
+ *   an active manual testSpeakLine session.
+ * - Explicit stop, document hidden, seek, or programme end always advance generation,
+ *   cancel the adapter, clear owner, and turn off the mic indicator before any new onStart.
  */
 export class SpeechFollowController {
   private adapter: SpeechAdapter;
   private generation = 0;
+  private owner: SpeechSessionOwner = null;
   private spokenCueIds = new Set<string>();
   private activeCueId: string | null = null;
   private activeCueHideMs: number | null = null;
@@ -256,12 +249,13 @@ export class SpeechFollowController {
     return this.isSpeakingNow;
   }
 
-  /**
-   * Immediately cancel any active speech, advance generation to shield stale callbacks,
-   * and optionally reset deduplication set (e.g. on seek / mode switch / restart).
-   */
+  getOwner(): SpeechSessionOwner {
+    return this.owner;
+  }
+
   stopAndInvalidate(resetHistory = false): void {
     this.generation += 1;
+    this.owner = null;
     this.activeCueId = null;
     this.activeCueHideMs = null;
     this.adapter.cancel();
@@ -272,29 +266,39 @@ export class SpeechFollowController {
   }
 
   /**
-   * Test a single dialogue line on demand (e.g. "试听一句").
+   * Test a single dialogue line on demand ("试听一句").
+   * Takes ownership ('manual') so follow-read syncFrame will not cancel it.
    */
   testSpeakLine(text: string): boolean {
     this.stopAndInvalidate(false);
     const gen = this.generation;
-    return this.adapter.speak(text, {
+    this.owner = 'manual';
+    const started = this.adapter.speak(text, {
       onStart: () => {
         if (gen !== this.generation) return;
         this.setSpeaking(true);
       },
       onEnd: () => {
         if (gen !== this.generation) return;
+        this.owner = null;
         this.setSpeaking(false);
       },
       onError: () => {
         if (gen !== this.generation) return;
+        this.owner = null;
         this.setSpeaking(false);
       },
     });
+    if (!started) {
+      this.owner = null;
+      this.setSpeaking(false);
+    }
+    return started;
   }
 
   /**
-   * Called from UI tick while playing. Never blocks or alters the programme clock.
+   * Called from demo tick while playing. Never alters the programme clock
+   * and never preempts an active 'manual' testSpeakLine session.
    */
   syncFrame(params: {
     enabled: boolean;
@@ -307,15 +311,29 @@ export class SpeechFollowController {
   }): void {
     const { enabled, isPlaying, speed, isHidden, timeMs, activeCaption, nextCaptionStartMs } = params;
 
-    if (!enabled || !isPlaying || speed !== 1 || isHidden) {
-      if (this.isSpeakingNow || this.activeCueId !== null) {
+    // Tab hidden always stops any speech regardless of owner
+    if (isHidden) {
+      if (this.owner !== null || this.isSpeakingNow) {
         this.stopAndInvalidate(false);
       }
       return;
     }
 
-    // Cancel late speech if we have passed the active cue's hide window or reached the next cue
+    // Manual preview owns the speech session until it ends or is explicitly stopped
+    if (this.owner === 'manual') {
+      return;
+    }
+
+    if (!enabled || !isPlaying || speed !== 1) {
+      if (this.owner === 'follow' || this.activeCueId !== null) {
+        this.stopAndInvalidate(false);
+      }
+      return;
+    }
+
+    // Cancel late follow speech if we passed the cue hide window or reached next cue
     if (
+      this.owner === 'follow' &&
       this.activeCueId !== null &&
       ((this.activeCueHideMs !== null && timeMs >= this.activeCueHideMs) ||
         (nextCaptionStartMs !== null && timeMs >= nextCaptionStartMs))
@@ -327,12 +345,10 @@ export class SpeechFollowController {
       return;
     }
 
-    // Never replay an already-spoken cue
     if (this.spokenCueIds.has(activeCaption.id)) {
       return;
     }
 
-    // Do not start a cue if we are already past its spokenEndMs (e.g. resumed mid-linger)
     if (timeMs >= activeCaption.spokenEndMs) {
       this.spokenCueIds.add(activeCaption.id);
       return;
@@ -341,8 +357,10 @@ export class SpeechFollowController {
     this.spokenCueIds.add(activeCaption.id);
     this.generation += 1;
     const gen = this.generation;
+    this.owner = 'follow';
     this.activeCueId = activeCaption.id;
     this.activeCueHideMs = activeCaption.hideMs;
+    this.setSpeaking(false);
 
     const started = this.adapter.speak(activeCaption.text, {
       onStart: () => {
@@ -351,12 +369,14 @@ export class SpeechFollowController {
       },
       onEnd: () => {
         if (gen !== this.generation) return;
+        this.owner = null;
         this.activeCueId = null;
         this.activeCueHideMs = null;
         this.setSpeaking(false);
       },
       onError: () => {
         if (gen !== this.generation) return;
+        this.owner = null;
         this.activeCueId = null;
         this.activeCueHideMs = null;
         this.setSpeaking(false);
@@ -364,6 +384,7 @@ export class SpeechFollowController {
     });
 
     if (!started) {
+      this.owner = null;
       this.activeCueId = null;
       this.activeCueHideMs = null;
       this.setSpeaking(false);
