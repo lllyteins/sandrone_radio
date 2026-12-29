@@ -104,7 +104,7 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
             st = file_path.stat()
 
             existing = conn.execute(
-                "SELECT id, bytes, mtime_ns, playable, disabled_reason FROM tracks WHERE rel_path = ?",
+                "SELECT id, content_hash, bytes, mtime_ns, playable, disabled_reason FROM tracks WHERE rel_path = ?",
                 (rel_path,),
             ).fetchone()
             if (
@@ -120,13 +120,32 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
                 continue
 
             content_hash = sha256_file(file_path)
-            # Unique ID per rel_path so duplicate copies of identical audio never collide on PRIMARY KEY,
-            # while sharing recording_key so cooldowns apply across duplicate files!
-            track_id = f"trk-{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()[:12]}"
+            # If a DIFFERENT recording replaced the file at the exact same rel_path:
+            # retire old track A in-place (preserving its immutable id, recording_key, work_key, artist & history!)
+            # so old plans referencing A fail preflight cleanly, and insert a brand-new unapproved track B!
+            if existing and existing["content_hash"] != content_hash:
+                archived_rel = f"{rel_path}#superseded-{existing['id'][-8:]}"
+                conn.execute(
+                    """
+                    UPDATE tracks
+                    SET rel_path = ?, playable = 0, disabled_reason = 'replaced_at_path', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (archived_rel, now_iso, existing["id"]),
+                )
+                existing = None
+
+            # Bind track_id to (rel_path, content_hash) so a new recording at the same path gets a fresh ID
+            # and NEVER inherits old track A's intro_safe_ms, pool_members approval, or last_played_at!
+            track_id = (
+                existing["id"]
+                if existing
+                else f"trk-{hashlib.sha256(f'{rel_path}|{content_hash}'.encode('utf-8')).hexdigest()[:12]}"
+            )
             recording_key = f"rec-{content_hash[:16]}"
             stem = file_path.stem
 
-            # Preserve last_played_at if this content_hash was previously scanned (e.g. renamed file)
+            # Preserve last_played_at ONLY if this exact content_hash was previously scanned (e.g. renamed file)
             prev_by_hash = conn.execute(
                 "SELECT last_played_at FROM tracks WHERE content_hash = ? AND last_played_at IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
                 (content_hash,),

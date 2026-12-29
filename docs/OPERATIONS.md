@@ -67,7 +67,15 @@ docker compose run --rm --no-deps radio-worker python -m server.cli import-pool 
   --pool default --file /exchange/pool_meta.csv --apply
 ```
 
-- CSV 表头参考 `docs/sample_pool_metadata.csv`，务必使用相对于 `/music` 的真实路径。
+- **从零准备 `/exchange/pool_meta.csv`**：
+  1. 先运行 `scan` 生成曲库记录，所有 `rel_path` 必须与 `/music` 下的相对路径完全一致（区分大小写，禁止前导 `/` 或 `..`）。
+  2. 脱敏样例（表头见 `docs/sample_pool_metadata.csv`）：
+     ```csv
+     rel_path,weight,banned,favorite,allowed_dayparts,holiday_tags,mood,is_vocal,energy,bpm,source_work,intro_safe_ms
+     classical/satie_gymnopedie_1.flac,1.2,0,1,evening;night;late_night,,calm,0,2,72,Gymnopedies,3500
+     piano/vocal_ballad_01.flac,1.0,0,0,afternoon;evening,,warm,1,3,84,Original,0
+     ```
+  3. 关键字段约束：`allowed_dayparts` 仅接受 7 档合法值（`dawn/morning/noon/afternoon/evening/night/late_night`，拼错会按行报错拒绝而不放宽）；人声曲目（`is_vocal=1`）或未实测前奏的曲目务必将 `intro_safe_ms` 设为 `0`；同一路径若替换成不同内容的录音，重扫会自动退役旧记录并要求对新录音重新审核。
 - `worker` 默认读取 `RADIO_WORKER_POOL_ID`（默认 `default`）且**绝不自动扩充人工精选池**（`auto_expand_pool=False`）。
 - **切勿在生产库运行 `init-demo` 或 `build-demo-broadcast`**（这两个命令已强制隔离至 `demo_sandbox/`，不会修改生产库，也不可作为生产开播手段）。
 
@@ -91,6 +99,8 @@ docker compose run --rm --no-deps radio-worker python -m server.cli render --dat
 docker compose run --rm --no-deps radio-worker python -m server.cli publish --date <D> --rev <R>
 ```
 
+> 同日同一 `revision` 一旦创建即不可变：输入未变时重跑 `plan` 返回只读原计划；曲池或预算变更时必须分配新修订号（如 `r002`），绝不覆盖或级联删除旧版本的已录台词。
+
 确认首次闭环无误后，再启动常驻调度器：
 ```bash
 docker compose --env-file .env up -d radio-worker
@@ -102,13 +112,24 @@ docker compose exec radio-worker python -m server.cli status
 
 ---
 
-## 6. 验收、备份、回滚与清理
+## 6. 三条独立验收路径与运维恢复
 
-- **Range 实测**（有 `mediaUrl` 后）：
-  ```bash
-  curl -i -H 'Range: bytes=0-15' "http://127.0.0.1:8713/media/<D>/<R>/day.m4a"
-  ```
-  预期返回 `206 Partial Content`、16 字节、`Accept-Ranges: bytes`、`Content-Range` 与 `ETag`。
+### 路径 A · 离线试听样带（合成信号验证，不上线）
+- 命令：`docker compose run --rm --no-deps radio-worker python -m server.cli build-audition-10m`
+- 预期：在 `/work/audition/audition-10m/` 生成 `mix.m4a`（48 kHz 双声道、600s）、`mix_decisions.json`（含 `audioStartSample` 与 `foregroundStartSample`）及解码 AAC 双频检出；**首页 `/` 此时仍为 `offline` 属正常**。
+- 失败处理：检查 FFmpeg 编解码器与 `/work` 磁盘空间，不触碰生产库。
+
+### 路径 B · 首次正式发布（单日端到端）
+- 按第 4–5 节完成 `scan → import-pool --apply → plan → script → export-tts → import-tts --require-publishable → render → publish`。
+- 预期：`/api/v1/now` 返回 `mode: "live"`；`curl -i -H 'Range: bytes=0-15' "http://127.0.0.1:8713/media/<D>/<R>/day.m4a"` 返回 `206 Partial Content`、16 字节、`Accept-Ranges: bytes`、`Content-Range` 与 `ETag`。
+- 失败处理：预检或全日质检失败不会切换 `published_days` 指针，查看报错列表（缺曲、未批准 take、B 资产缺失或时长不符）修复后新建 `r002` 重试。
+
+### 路径 C · 次日定时接续（`radio-worker` 自动跨日）
+- 启动 `radio-worker`，观察前一日 08/09/18/20/22 节点及次日 00:00 换日。
+- 预期：20:00 `validated → ready`，22:00 独立 tick `ready → published`，次日 00:00 无缝切至新日主带。
+- 失败处理：若 20:00 前仍缺正式配音，渲染会被严格阻断（绝不误播预览/静音），次日 00:00 自动退回已批准的 `evergreen` 或明确显示 `offline`。
+
+### 备份、严格回滚与安全清理
 - **SQLite 热备份**（WAL 安全）：
   ```bash
   sqlite3 /volume1/radio/state/radio.sqlite3 ".backup '/volume1/radio/state/backup_$(date +%Y%m%d).sqlite3'"
@@ -117,9 +138,9 @@ docker compose exec radio-worker python -m server.cli status
   ```bash
   docker compose exec radio-worker python -m server.cli rollback --date <D>
   ```
-- **安全清理**（默认只预览候选列表，绝不删除在播、回滚历史、`ready`/`rendering` 与 `evergreen`）：
+- **安全清理**（仅枚举 `YYYY-MM-DD` 正式日目录下含 `manifest.json` 的版本，自动排除 `demo_sandbox`、`evergreen`、未知目录、`.staging-*`、在播、回滚历史与 `ready`/`rendering`；默认只预览）：
   ```bash
   docker compose exec radio-worker python -m server.cli cleanup
-  # 人工核对候选后再加 --confirm 执行删除
+  # 人工核对 candidates 列表后再加 --confirm 执行删除
   docker compose exec radio-worker python -m server.cli cleanup --confirm
   ```

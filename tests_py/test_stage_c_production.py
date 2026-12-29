@@ -130,9 +130,27 @@ def test_stage_c_streaming_render_publish_rollback_evergreen_and_midnight_rollov
     assert now_d3["mode"] == "evergreen"
     assert now_d3["serviceDate"] == "evergreen"
 
-    # 4. Retention cleanup (dry_run=True by default) protects rollback history, live, & evergreen!
-    preview_removed = cleanup_old_revisions(cfg, dry_run=True)
-    assert "2026-12-29/r002" not in preview_removed  # r002 is in published_history!
+    # 4. Retention cleanup: inspect candidates list (not dict keys!), protect rollback history & demo_sandbox,
+    #    and verify an obsolete unreferenced formal revision IS listed and deleted on dry_run=False.
+    sandbox_dir = cfg.broadcast_dir / "demo_sandbox" / "2026-12-29" / "r001-demo90s"
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    (sandbox_dir / "manifest.json").write_text('{"serviceDate":"2026-12-29","revision":"r001-demo90s"}', encoding="utf-8")
+
+    obsolete_dir = cfg.broadcast_dir / "2026-12-28" / "r999"
+    obsolete_dir.mkdir(parents=True, exist_ok=True)
+    (obsolete_dir / "manifest.json").write_text('{"serviceDate":"2026-12-28","revision":"r999"}', encoding="utf-8")
+
+    preview = cleanup_old_revisions(cfg, dry_run=True)
+    assert "2026-12-29/r001" not in preview["candidates"]  # r001 is live!
+    assert "demo_sandbox/2026-12-29" not in preview["candidates"]
+    assert "2026-12-29/r002" in preview["candidates"]  # superseded rolled-back revision
+    assert "2026-12-28/r999" in preview["candidates"]
+    assert preview["removed"] == []
+
+    applied = cleanup_old_revisions(cfg, dry_run=False)
+    assert "2026-12-28/r999" in applied["removed"]
+    assert "2026-12-29/r002" in applied["removed"]
+    assert not obsolete_dir.exists()
+    assert sandbox_dir.is_dir()
     assert (cfg.broadcast_dir / "2026-12-29" / "r001" / "day.m4a").is_file()
-    assert (cfg.broadcast_dir / "2026-12-29" / "r002" / "day.m4a").is_file()
     assert (cfg.broadcast_dir / "evergreen" / "r001-evergreen" / "day.m4a").is_file()

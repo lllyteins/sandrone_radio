@@ -128,11 +128,14 @@ export function LiveRadioApp() {
   const durationMsRef = useRef<number>(0);
   const audioTimeMsRef = useRef<number>(0);
   const liveClockMsRef = useRef<number>(0);
+  const cuesCoveredFromMsRef = useRef<number>(-1);
   const cuesCoveredUntilMsRef = useRef<number>(-1);
   const cueReqSeqRef = useRef<number>(0);
   const cueInFlightRef = useRef<boolean>(false);
   const cueBackoffUntilMsRef = useRef<number>(0);
   const nowReqSeqRef = useRef<number>(0);
+  const actionGenRef = useRef<number>(0);
+  const hasEverPlayedRef = useRef<boolean>(false);
   const activeRevisionRef = useRef<string | null>(null);
   const activeServiceDateRef = useRef<string | null>(null);
   const activeProgrammeKeyRef = useRef<string | null>(null);
@@ -152,7 +155,9 @@ export function LiveRadioApp() {
   const [audioTimeMs, setAudioTimeMs] = useState(0);
   const [liveClockMs, setLiveClockMs] = useState(0);
   const [volume, setVolume] = useState(initialPrefs.volume);
-  const [isMasterMuted, setIsMasterMuted] = useState(false);
+  const [isUserMuted, setIsUserMuted] = useState(false);
+  const [isSleepSilenced, setIsSleepSilenced] = useState(false);
+  const isMasterMuted = isUserMuted || isSleepSilenced;
   const [roomAudio, setRoomAudio] = useState<RoomAudioSettings>(initialPrefs.roomAudio);
   // Session-only user gesture authorization: saved prefs NEVER unmute video on reload before an explicit click!
   const [hasUserAudioGesture, setHasUserAudioGesture] = useState(false);
@@ -200,7 +205,7 @@ export function LiveRadioApp() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Apply programme volume & master mute to persistent <audio>
+  // Apply programme volume & effective master mute to persistent <audio>
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.volume = isMasterMuted ? 0 : volume;
@@ -217,7 +222,7 @@ export function LiveRadioApp() {
       sleepGenRef.current += 1;
       audioRef.current?.pause();
       setIsPlaying(false);
-      setIsMasterMuted(true);
+      setIsSleepSilenced(true);
       setSleepMinutes(0);
       setSleepRemainingSec(null);
       return true;
@@ -227,8 +232,8 @@ export function LiveRadioApp() {
   }, []);
 
   /**
-   * Fetch cues proactively with composite identity (serviceDate|revision|playGen) & sequence guard
-   * so out-of-order responses or same-name `r001` across consecutive days NEVER collide.
+   * Fetch cues proactively with composite identity (serviceDate|revision|playGen), single-flight guard,
+   * and both fromMs/toMs coverage bounds so paused replay cues are NEVER clobbered by live position.
    */
   const fetchCuesWindow = useCallback(async (serviceDate: string, rev: string, centerMs: number, force = false) => {
     if (!force && (cueInFlightRef.current || Date.now() < cueBackoffUntilMsRef.current)) {
@@ -237,17 +242,23 @@ export function LiveRadioApp() {
     cueInFlightRef.current = true;
     const seq = ++cueReqSeqRef.current;
     const reqKey = `${serviceDate}|${rev}|${playGenRef.current}`;
+    const reqReplayState = isReplayRef.current;
     try {
       const fromMs = Math.max(0, Math.floor(centerMs - 15_000));
       const toMs = Math.floor(centerMs + 60_000);
       const dayParam = serviceDate ? `day=${encodeURIComponent(serviceDate)}&` : '';
-      const res = await fetchJson<{ revision: string; toMs: number; cues: LiveCueItem[] }>(
+      const res = await fetchJson<{ revision: string; fromMs?: number; toMs: number; cues: LiveCueItem[] }>(
         `/api/v1/cues?${dayParam}rev=${encodeURIComponent(rev)}&fromMs=${fromMs}&toMs=${toMs}`
       );
       if (seq !== cueReqSeqRef.current || activeProgrammeKeyRef.current !== reqKey) {
         return;
       }
+      // Late live cue response MUST NOT overwrite replay cues if user switched into replay!
+      if (!reqReplayState && isReplayRef.current) {
+        return;
+      }
       cueBackoffUntilMsRef.current = 0;
+      cuesCoveredFromMsRef.current = typeof res.fromMs === 'number' ? res.fromMs : fromMs;
       cuesCoveredUntilMsRef.current = res.toMs;
       setCues(res.cues);
     } catch {
@@ -417,9 +428,10 @@ export function LiveRadioApp() {
           });
       }
 
-      // Renew cues strictly before server's anti-spoiler cutoff (`toMs`) so there is ZERO gap!
-      const curMs = isPlayingRef.current ? audioTimeMsRef.current : targetMs;
-      if (curMs >= cuesCoveredUntilMsRef.current - 3_000) {
+      // Renew cues around replay position when in replay (even paused!), or live position otherwise.
+      // Check BOTH fromMs and toMs bounds so seeking backwards or resuming after pause always has cues!
+      const curMs = isReplayRef.current || isPlayingRef.current ? audioTimeMsRef.current : targetMs;
+      if (curMs < cuesCoveredFromMsRef.current || curMs >= cuesCoveredUntilMsRef.current - 3_000) {
         void fetchCuesWindow(svcDate, rev, curMs);
       }
     }, 1000);
@@ -466,6 +478,7 @@ export function LiveRadioApp() {
       setAudioTimeMs(ms);
     };
     const onPlay = () => {
+      hasEverPlayedRef.current = true;
       setIsPlaying(true);
       setErrorMessage(null);
     };
@@ -529,6 +542,7 @@ export function LiveRadioApp() {
     const audio = audioRef.current;
     if (!audio || !nowMeta || nowMeta.mode === 'offline' || !nowMeta.mediaUrl) return;
 
+    const myActionGen = ++actionGenRef.current;
     setHasUserAudioGesture(true);
     setVideoResumeTrigger((n) => n + 1);
 
@@ -542,8 +556,76 @@ export function LiveRadioApp() {
       return;
     }
 
-    if (isMasterMuted) setIsMasterMuted(false);
+    // Only clear sleep silence on explicit play — NEVER override user-initiated mute (isUserMuted)!
+    if (isSleepSilenced) setIsSleepSilenced(false);
     const mySleepGen = sleepGenRef.current;
+
+    const executePlay = (seekTargetSec: number) => {
+      if (mySleepGen !== sleepGenRef.current || myActionGen !== actionGenRef.current) return;
+      const startPlayback = () => {
+        if (mySleepGen !== sleepGenRef.current || myActionGen !== actionGenRef.current) return;
+        try {
+          if (Math.abs(audio.currentTime - seekTargetSec) > 0.25) {
+            audio.currentTime = seekTargetSec;
+          }
+        } catch {
+          // will seek on loadedmetadata
+        }
+        audio
+          .play()
+          .then(() => {
+            if (mySleepGen !== sleepGenRef.current || myActionGen !== actionGenRef.current) {
+              audio.pause();
+              return;
+            }
+            hasEverPlayedRef.current = true;
+            setIsPlaying(true);
+            setErrorMessage(null);
+          })
+          .catch(() => {
+            setIsPlaying(false);
+            setErrorMessage('浏览器拦截了自动播放，请再次点击「打开收音机」开始收听。');
+          });
+      };
+
+      if (audio.readyState >= 1) {
+        startPlayback();
+      } else {
+        const onLoaded = () => {
+          audio.removeEventListener('loadedmetadata', onLoaded);
+          if (mySleepGen !== sleepGenRef.current || myActionGen !== actionGenRef.current) return;
+          try {
+            audio.currentTime = seekTargetSec;
+          } catch {
+            // ignore
+          }
+        };
+        audio.addEventListener('loadedmetadata', onLoaded);
+        startPlayback();
+      }
+    };
+
+    // Idle midnight rollover guard: if opened before midnight (paused) and first played after dayEndMs,
+    // refresh /api/v1/now FIRST so we switch to the new service day's currentSrc and align to ~5s!
+    const estNowMs = performance.now() + clockOffsetMsRef.current;
+    const pastDayEnd =
+      !isReplayRef.current &&
+      nowMeta.dayEndMs !== null &&
+      (estNowMs >= nowMeta.dayEndMs || Date.now() >= nowMeta.dayEndMs);
+    if (pastDayEnd) {
+      void refreshFromServer(1).then((latest) => {
+        if (mySleepGen !== sleepGenRef.current || myActionGen !== actionGenRef.current) return;
+        if (!latest || latest.mode === 'offline' || !dayStartMsRef.current) return;
+        const freshTargetSec = computeLiveTargetSec(
+          dayStartMsRef.current,
+          durationMsRef.current,
+          clockOffsetMsRef.current,
+          performance.now()
+        );
+        executePlay(freshTargetSec);
+      });
+      return;
+    }
 
     const seekTargetSec = isReplayRef.current
       ? audioTimeMsRef.current / 1000
@@ -553,60 +635,21 @@ export function LiveRadioApp() {
           clockOffsetMsRef.current,
           performance.now()
         );
-
-    const startPlayback = () => {
-      if (mySleepGen !== sleepGenRef.current) return;
-      try {
-        if (Math.abs(audio.currentTime - seekTargetSec) > 0.25) {
-          audio.currentTime = seekTargetSec;
-        }
-      } catch {
-        // will seek on loadedmetadata
-      }
-      audio
-        .play()
-        .then(() => {
-          if (mySleepGen !== sleepGenRef.current) {
-            audio.pause();
-            return;
-          }
-          setIsPlaying(true);
-          setErrorMessage(null);
-        })
-        .catch(() => {
-          setIsPlaying(false);
-          setErrorMessage('浏览器拦截了自动播放，请再次点击「打开收音机」开始收听。');
-        });
-    };
-
-    if (audio.readyState >= 1) {
-      startPlayback();
-    } else {
-      const onLoaded = () => {
-        audio.removeEventListener('loadedmetadata', onLoaded);
-        if (mySleepGen !== sleepGenRef.current) return;
-        try {
-          audio.currentTime = seekTargetSec;
-        } catch {
-          // ignore
-        }
-      };
-      audio.addEventListener('loadedmetadata', onLoaded);
-      startPlayback();
-    }
-  }, [nowMeta, isMasterMuted]);
+    executePlay(seekTargetSec);
+  }, [nowMeta, isSleepSilenced, refreshFromServer]);
 
   const handleReturnToLive = useCallback(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    const myActionGen = ++actionGenRef.current;
     setHasUserAudioGesture(true);
     setVideoResumeTrigger((n) => n + 1);
     setIsReplay(false);
     const mySleepGen = sleepGenRef.current;
 
-    // Always refresh /api/v1/now first so returning from yesterday's replay lands on today's live day
+    // Always refresh /api/v1/now first; guard with actionGenRef so a subsequent Pause or Seek wins!
     void refreshFromServer(1).then((latest) => {
-      if (mySleepGen !== sleepGenRef.current) return;
+      if (mySleepGen !== sleepGenRef.current || myActionGen !== actionGenRef.current) return;
       if (!latest || latest.mode === 'offline' || !dayStartMsRef.current) return;
       const targetSec = computeLiveTargetSec(
         dayStartMsRef.current,
@@ -633,6 +676,7 @@ export function LiveRadioApp() {
    */
   const handleSeekReplay = useCallback(
     (ms: number) => {
+      actionGenRef.current += 1;
       const maxAllowed = Math.max(0, liveClockMsRef.current);
       const clamped = Math.max(0, Math.min(maxAllowed, ms));
       setIsReplay(true);
@@ -646,7 +690,7 @@ export function LiveRadioApp() {
         }
       }
       if (activeRevisionRef.current) {
-        void fetchCuesWindow(activeServiceDateRef.current ?? '', activeRevisionRef.current, clamped);
+        void fetchCuesWindow(activeServiceDateRef.current ?? '', activeRevisionRef.current, clamped, true);
       }
     },
     [fetchCuesWindow]
@@ -859,7 +903,7 @@ export function LiveRadioApp() {
     !roomAudio.radioOnly &&
     roomAudio.foleyEnabled &&
     stageVariant.audioMode !== 'muted' &&
-    (isPlaying || roomAudio.keepFireWhenPaused) &&
+    (isPlaying || (roomAudio.keepFireWhenPaused && hasEverPlayedRef.current)) &&
     !inProtectedQuietWindow;
   const effectiveStageVol = stageAudioAllowed
     ? roomAudio.roomVolume * (snapshot.isCaptionVoiceWindow ? 0.35 : 1.0)
@@ -941,9 +985,19 @@ export function LiveRadioApp() {
                 onSeekReplay={handleSeekReplay}
                 onVolumeChange={(v) => {
                   setVolume(v);
-                  if (v > 0 && isMasterMuted) setIsMasterMuted(false);
+                  if (v > 0) {
+                    setIsUserMuted(false);
+                    setIsSleepSilenced(false);
+                  }
                 }}
-                onToggleMasterMute={() => setIsMasterMuted((m) => !m)}
+                onToggleMasterMute={() => {
+                  if (isMasterMuted) {
+                    setIsUserMuted(false);
+                    setIsSleepSilenced(false);
+                  } else {
+                    setIsUserMuted(true);
+                  }
+                }}
                 onUpdateRoomAudio={(patch) => {
                   setHasUserAudioGesture(true);
                   setVideoResumeTrigger((n) => n + 1);
