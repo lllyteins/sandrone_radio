@@ -150,16 +150,19 @@ def generate_cup_click_clip(path: Path, soft: bool = False) -> Path:
     return path
 
 
-def ensure_demo_source_assets(music_dir: Path, work_dir: Path) -> dict[str, Path]:
-    """Generate reproducible local music & synthetic test audio assets (zero secrets/external files)."""
-    music_dir.mkdir(parents=True, exist_ok=True)
-    work_dir.mkdir(parents=True, exist_ok=True)
+def ensure_demo_source_assets(_music_dir: Path | None, work_dir: Path) -> dict[str, Path]:
+    """
+    Generate reproducible synthetic test audio assets strictly inside work_dir/fixtures.
+    NEVER writes into /music:ro (the owner's read-only music directory).
+    """
+    fixtures_dir = work_dir / "fixtures"
+    fixtures_dir.mkdir(parents=True, exist_ok=True)
 
-    m03 = music_dir / "01_hex_star_outro.wav"
-    m04 = music_dir / "02_empty_chair_waltz.wav"
-    b01 = work_dir / "b01_porcelain_stinger.wav"
-    cup_normal = work_dir / "sfx_cup_normal.wav"
-    cup_soft = work_dir / "sfx_cup_soft.wav"
+    m03 = fixtures_dir / "01_hex_star_outro.wav"
+    m04 = fixtures_dir / "02_empty_chair_waltz.wav"
+    b01 = fixtures_dir / "b01_porcelain_stinger.wav"
+    cup_normal = fixtures_dir / "sfx_cup_normal.wav"
+    cup_soft = fixtures_dir / "sfx_cup_soft.wav"
 
     if not m03.exists():
         generate_test_music_track(m03, duration_sec=18.0, root_hz=261.63, tempo_bpm=72.0)
@@ -173,9 +176,34 @@ def ensure_demo_source_assets(music_dir: Path, work_dir: Path) -> dict[str, Path
         generate_cup_click_clip(cup_soft, soft=True)
 
     return {
+        "fixtures_dir": fixtures_dir,
         "m03": m03,
         "m04": m04,
         "b01": b01,
         "cup_normal": cup_normal,
         "cup_soft": cup_soft,
     }
+
+
+def ensure_three_track_fixture_library(work_dir: Path) -> Path:
+    """
+    Create 3 isolated fixture audio files inside work_dir/fixtures/library (never touching /music:ro):
+    1. safe_intro_felt.wav: quiet 4.5s intro then warm chord melody (safe intro = 4000ms, instrumental)
+    2. immediate_lead_vocal.wav: lead voice-range melody right from 0.0s (is_vocal=1, intro_safe_ms=0)
+    3. pure_instrumental_waltz.wav: pure 3/4 instrumental (is_vocal=0, intro_safe_ms=2500)
+    """
+    lib_dir = work_dir / "fixtures" / "library"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+
+    f1 = lib_dir / "01_safe_intro_felt.wav"
+    f2 = lib_dir / "02_immediate_lead_vocal.wav"
+    f3 = lib_dir / "03_pure_instrumental_waltz.wav"
+
+    if not f1.exists():
+        generate_test_music_track(f1, duration_sec=12.0, root_hz=246.94, tempo_bpm=68.0)
+    if not f2.exists():
+        generate_test_music_track(f2, duration_sec=10.0, root_hz=392.00, tempo_bpm=92.0)
+    if not f3.exists():
+        generate_test_music_track(f3, duration_sec=14.0, root_hz=293.66, tempo_bpm=78.0)
+
+    return lib_dir

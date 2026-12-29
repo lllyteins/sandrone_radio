@@ -5,20 +5,14 @@ interface StageProps {
   isPortrait: boolean;
   isPureView: boolean;
   onExitPureView: () => void;
+  /** Bus-2 embedded video audio: always false by default; only true after explicit user gesture */
+  stageAudioEnabled?: boolean;
+  /** Effective volume (0..1) after room slider + speech ducking */
+  stageAudioVolume?: number;
+  /** Debug-only override in /demo allowing audition of audioMode='muted' MP4 tracks */
+  allowMutedAudition?: boolean;
 }
 
-/**
- * Replaceable Stage component for 「至冬·炉边工坊」.
- *
- * Phase 1 (no media assets): renders a restrained, detailed static CSS/SVG
- * winter night diorama room leaving the central character zone (x 43–65%, y 21–71%)
- * clean and unobstructed. Zero missing-image network requests.
- *
- * Phase 2 (when STAGE_MEDIA_CONFIG URLs are filled): loads only the single matching
- * orientation variant, displays poster first, transitions to muted loop playsInline
- * video once ready, pauses when tab is hidden, respects reduced-motion and saveData,
- * and falls back cleanly to the static room on error.
- */
 function computeAllowVideo(): boolean {
   if (typeof window === 'undefined') return false;
   const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
@@ -27,7 +21,14 @@ function computeAllowVideo(): boolean {
   return !prefersReduced && !saveData;
 }
 
-function StageInner({ isPortrait, isPureView, onExitPureView }: StageProps) {
+function StageInner({
+  isPortrait,
+  isPureView,
+  onExitPureView,
+  stageAudioEnabled = false,
+  stageAudioVolume = 0,
+  allowMutedAudition = false,
+}: StageProps) {
   const variant = isPortrait ? STAGE_MEDIA_CONFIG.mobile : STAGE_MEDIA_CONFIG.desktop;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const activePosterUrlRef = useRef(variant.posterUrl);
@@ -54,10 +55,25 @@ function StageInner({ isPortrait, isPureView, onExitPureView }: StageProps) {
     return () => mq.removeEventListener?.('change', onChange);
   }, []);
 
+  // Synchronize Bus-2 video muted/volume state without ever reloading the video element
+  const canUnmuteVideo =
+    stageAudioEnabled &&
+    stageAudioVolume > 0 &&
+    allowVideo &&
+    !videoFailed &&
+    (variant.audioMode !== 'muted' || allowMutedAudition);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.muted = true;
+    const clampedVol = Math.max(0, Math.min(1, stageAudioVolume * variant.gain));
+    video.muted = !canUnmuteVideo;
+    video.volume = canUnmuteVideo ? clampedVol : 0;
+  }, [canUnmuteVideo, stageAudioVolume, variant.gain]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
     if (!variant.videoUrl || !allowVideo || videoFailed) return;
 
     const handleVisibility = () => {

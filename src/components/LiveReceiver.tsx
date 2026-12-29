@@ -1,7 +1,17 @@
+import { useState } from 'react';
 import { formatDurationMs } from '../engine/timeline';
 import type { LivePublicEvent } from '../engine/liveClock';
+import type { StageAudioMode } from '../config/stageMedia';
 
 export type SleepTimerMinutes = 0 | 15 | 30 | 60;
+
+export interface RoomAudioSettings {
+  radioOnly: boolean;
+  roomVolume: number;
+  foleyEnabled: boolean;
+  fireAmbienceEnabled: boolean;
+  keepFireWhenPaused: boolean;
+}
 
 interface LiveReceiverProps {
   mode: 'live' | 'evergreen' | 'offline';
@@ -11,9 +21,15 @@ interface LiveReceiverProps {
   currentEvent: LivePublicEvent | null;
   nextEvent: LivePublicEvent | null;
   currentTimeMs: number;
+  /** Maximum seekable position (<= current live station position; never seek into future) */
+  maxSeekMs: number;
   durationMs: number;
   isSpeaking: boolean;
   volume: number;
+  isMasterMuted: boolean;
+  roomAudio: RoomAudioSettings;
+  stageAudioMode: StageAudioMode;
+  stageIncludesFire: boolean;
   sleepMinutes: SleepTimerMinutes;
   sleepRemainingSec: number | null;
   errorMessage: string | null;
@@ -21,6 +37,8 @@ interface LiveReceiverProps {
   onReturnToLive: () => void;
   onSeekReplay: (ms: number) => void;
   onVolumeChange: (vol: number) => void;
+  onToggleMasterMute: () => void;
+  onUpdateRoomAudio: (patch: Partial<RoomAudioSettings>) => void;
   onCycleSleepTimer: () => void;
   onRetryConnection: () => void;
   onOpenSchedule: () => void;
@@ -34,9 +52,14 @@ export function LiveReceiver({
   currentEvent,
   nextEvent,
   currentTimeMs,
+  maxSeekMs,
   durationMs,
   isSpeaking,
   volume,
+  isMasterMuted,
+  roomAudio,
+  stageAudioMode,
+  stageIncludesFire,
   sleepMinutes,
   sleepRemainingSec,
   errorMessage,
@@ -44,10 +67,13 @@ export function LiveReceiver({
   onReturnToLive,
   onSeekReplay,
   onVolumeChange,
+  onToggleMasterMute,
+  onUpdateRoomAudio,
   onCycleSleepTimer,
   onRetryConnection,
   onOpenSchedule,
 }: LiveReceiverProps) {
+  const [showRoomPopover, setShowRoomPopover] = useState(false);
   const isOffline = mode === 'offline';
 
   const statusLabel = isOffline
@@ -76,6 +102,89 @@ export function LiveReceiver({
           <button type="button" className="ctrl-chip" onClick={isOffline ? onRetryConnection : onTogglePlay}>
             重试
           </button>
+        </div>
+      )}
+
+      {showRoomPopover && (
+        <div className="tts-popover" role="region" aria-label="房间声音控制">
+          <div className="tts-popover__head">
+            <div className="tts-popover__title-group">
+              <span className="tts-popover__badge">房间声景</span>
+              <span className="tts-popover__voice">
+                {stageAudioMode === 'muted'
+                  ? '当前调试画面静音（仅电台主带）'
+                  : '随画动作声可用'}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="tts-popover__close"
+              onClick={() => setShowRoomPopover(false)}
+            >
+              收起
+            </button>
+          </div>
+
+          <div className="tts-popover__controls">
+            <button
+              type="button"
+              className={`tts-btn ${roomAudio.radioOnly ? 'is-active' : ''}`}
+              onClick={() => onUpdateRoomAudio({ radioOnly: !roomAudio.radioOnly })}
+              aria-pressed={roomAudio.radioOnly}
+            >
+              {roomAudio.radioOnly ? '仅听电台（已开启）' : '仅听电台'}
+            </button>
+
+            <label className="volume-control" aria-label="房间音量">
+              <span className="volume-control__label">房间</span>
+              <input
+                type="range"
+                className="volume-control__slider"
+                min={0}
+                max={1}
+                step={0.05}
+                disabled={roomAudio.radioOnly || isMasterMuted}
+                value={roomAudio.roomVolume}
+                onChange={(e) => onUpdateRoomAudio({ roomVolume: Number(e.target.value) })}
+                aria-label="房间音量调节"
+              />
+            </label>
+
+            <button
+              type="button"
+              className={`tts-btn ${!roomAudio.radioOnly && roomAudio.foleyEnabled ? 'is-active' : ''}`}
+              disabled={roomAudio.radioOnly || stageAudioMode === 'muted'}
+              onClick={() => onUpdateRoomAudio({ foleyEnabled: !roomAudio.foleyEnabled })}
+              aria-pressed={roomAudio.foleyEnabled}
+            >
+              随画动作
+            </button>
+
+            <button
+              type="button"
+              className={`tts-btn ${!roomAudio.radioOnly && roomAudio.fireAmbienceEnabled ? 'is-active' : ''}`}
+              disabled={roomAudio.radioOnly || stageIncludesFire}
+              onClick={() =>
+                onUpdateRoomAudio({ fireAmbienceEnabled: !roomAudio.fireAmbienceEnabled })
+              }
+              aria-pressed={roomAudio.fireAmbienceEnabled}
+              title={stageIncludesFire ? '成片已含炉火声，已禁用重复炉火底' : '独立炉火环境底'}
+            >
+              {stageIncludesFire ? '炉火（随片）' : '炉火环境'}
+            </button>
+
+            <button
+              type="button"
+              className={`tts-btn ${roomAudio.keepFireWhenPaused ? 'is-active' : ''}`}
+              disabled={roomAudio.radioOnly}
+              onClick={() =>
+                onUpdateRoomAudio({ keepFireWhenPaused: !roomAudio.keepFireWhenPaused })
+              }
+              aria-pressed={roomAudio.keepFireWhenPaused}
+            >
+              暂停留炉火
+            </button>
+          </div>
         </div>
       )}
 
@@ -138,7 +247,10 @@ export function LiveReceiver({
             step={250}
             value={Math.round(currentTimeMs)}
             disabled={isOffline}
-            onChange={(e) => onSeekReplay(Number(e.target.value))}
+            onChange={(e) => {
+              const requested = Number(e.target.value);
+              onSeekReplay(Math.min(requested, maxSeekMs));
+            }}
             aria-label={isReplay ? '回听进度条' : '当前播出进度条'}
             style={{
               background: `linear-gradient(to right, #F2AE68 ${(progress * 100).toFixed(2)}%, rgba(195, 183, 172, 0.22) ${(progress * 100).toFixed(2)}%)`,
@@ -166,19 +278,36 @@ export function LiveReceiver({
           </button>
 
           <div className="receiver-secondary-group">
-            <label className="volume-control" aria-label="音量">
-              <span className="volume-control__label">音量</span>
+            <label className="volume-control" aria-label="节目音量">
+              <button
+                type="button"
+                className="volume-mute-btn"
+                onClick={onToggleMasterMute}
+                aria-pressed={isMasterMuted}
+                title={isMasterMuted ? '取消总静音' : '总静音（静音所有音轨）'}
+              >
+                {isMasterMuted ? '已静音' : '节目'}
+              </button>
               <input
                 type="range"
                 className="volume-control__slider"
                 min={0}
                 max={1}
                 step={0.05}
-                value={volume}
+                value={isMasterMuted ? 0 : volume}
                 onChange={(e) => onVolumeChange(Number(e.target.value))}
-                aria-label="音量调节"
+                aria-label="节目音量调节"
               />
             </label>
+
+            <button
+              type="button"
+              className={`ctrl-chip ${showRoomPopover ? 'is-active' : ''}`}
+              onClick={() => setShowRoomPopover((v) => !v)}
+              aria-expanded={showRoomPopover}
+            >
+              房间
+            </button>
 
             <button
               type="button"

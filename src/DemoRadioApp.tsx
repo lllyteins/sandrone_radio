@@ -116,6 +116,10 @@ export function DemoRadioApp() {
   const [compactTab, setCompactTab] = useState<'schedule' | 'index'>('schedule');
   const panelTriggerRef = useRef<HTMLButtonElement | null>(null);
 
+  // Debug-only MP4 embedded audio audition (ONLY in /demo; never auto-unmutes on /)
+  const [videoAuditionMode, setVideoAuditionMode] = useState<'programme' | 'video_only' | 'both'>('programme');
+  const [videoAuditionVolume, setVideoAuditionVolume] = useState(0.72);
+
   // Debug Web Speech API (ONLY initialized in /demo, NEVER in live radio)
   const speechAdapterRef = useRef<BrowserSpeechAdapter | null>(null);
   const speechCtrlRef = useRef<SpeechFollowController | null>(null);
@@ -447,6 +451,9 @@ export function DemoRadioApp() {
           isPortrait={viewport.isPortrait}
           isPureView={viewMode === 'pure'}
           onExitPureView={handleExitPureView}
+          stageAudioEnabled={videoAuditionMode !== 'programme'}
+          stageAudioVolume={videoAuditionMode !== 'programme' ? videoAuditionVolume : 0}
+          allowMutedAudition
         />
 
         {viewMode !== 'pure' && (
@@ -463,6 +470,41 @@ export function DemoRadioApp() {
             />
 
             <div className="receiver-dock">
+              <div className="debug-audition-bar" role="region" aria-label="调试原片音轨试听">
+                <span className="debug-audition-bar__label">原片音轨调试</span>
+                <button
+                  type="button"
+                  className={`cat-chip ${videoAuditionMode === 'programme' ? 'is-active' : ''}`}
+                  onClick={() => setVideoAuditionMode('programme')}
+                >
+                  仅节目
+                </button>
+                <button
+                  type="button"
+                  className={`cat-chip ${videoAuditionMode === 'video_only' ? 'is-active' : ''}`}
+                  onClick={() => setVideoAuditionMode('video_only')}
+                >
+                  仅原片声
+                </button>
+                <button
+                  type="button"
+                  className={`cat-chip ${videoAuditionMode === 'both' ? 'is-active' : ''}`}
+                  onClick={() => setVideoAuditionMode('both')}
+                >
+                  同时试听
+                </button>
+                <input
+                  type="range"
+                  className="volume-control__slider"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  disabled={videoAuditionMode === 'programme'}
+                  value={videoAuditionVolume}
+                  onChange={(e) => setVideoAuditionVolume(Number(e.target.value))}
+                  aria-label="原片音轨试听音量"
+                />
+              </div>
               <Caption
                 activeCaption={snapshot.activeCaption}
                 isCaptionVoiceWindow={snapshot.isCaptionVoiceWindow}

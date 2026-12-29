@@ -104,10 +104,15 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
             st = file_path.stat()
 
             existing = conn.execute(
-                "SELECT id, bytes, mtime_ns, playable FROM tracks WHERE rel_path = ?",
+                "SELECT id, bytes, mtime_ns, playable, disabled_reason FROM tracks WHERE rel_path = ?",
                 (rel_path,),
             ).fetchone()
-            if existing and existing["bytes"] == st.st_size and existing["mtime_ns"] == st.st_mtime_ns:
+            if (
+                existing
+                and existing["bytes"] == st.st_size
+                and existing["mtime_ns"] == st.st_mtime_ns
+                and existing["disabled_reason"] != "missing_file"
+            ):
                 if existing["playable"]:
                     playable += 1
                 else:
@@ -115,9 +120,18 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
                 continue
 
             content_hash = sha256_file(file_path)
-            track_id = f"trk-{content_hash[:12]}"
+            # Unique ID per rel_path so duplicate copies of identical audio never collide on PRIMARY KEY,
+            # while sharing recording_key so cooldowns apply across duplicate files!
+            track_id = f"trk-{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()[:12]}"
             recording_key = f"rec-{content_hash[:16]}"
             stem = file_path.stem
+
+            # Preserve last_played_at if this content_hash was previously scanned (e.g. renamed file)
+            prev_by_hash = conn.execute(
+                "SELECT last_played_at FROM tracks WHERE content_hash = ? AND last_played_at IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+                (content_hash,),
+            ).fetchone()
+            inherited_last_played = prev_by_hash["last_played_at"] if prev_by_hash else None
 
             try:
                 probed = probe_audio(file_path)
@@ -131,7 +145,7 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
                 duration_samples_48k = int(round(duration_sec * 48_000))
                 tags = fmt.get("tags") or {}
                 title = str(tags.get("title") or stem)
-                artist = str(tags.get("artist") or "第七频段测试曲库")
+                artist = str(tags.get("artist") or "未标艺人")
                 work_key = f"wrk-{hashlib.sha1(title.lower().encode('utf-8')).hexdigest()[:12]}"
                 lufs, tp = measure_loudness(file_path)
                 is_playable = 1
@@ -147,14 +161,13 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
                 disabled_reason = str(exc)
                 unplayable += 1
 
-            # Handle rename if same content_hash previously existed under another rel_path
             conn.execute(
                 """
                 INSERT INTO tracks (
                     id, recording_key, work_key, rel_path, content_hash, bytes, mtime_ns,
                     duration_samples_48k, title, artist, tags_json, loudness_lufs, true_peak_dbtp,
-                    intro_safe_ms, first_vocal_ms, playable, disabled_reason, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    intro_safe_ms, first_vocal_ms, playable, disabled_reason, last_played_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rel_path) DO UPDATE SET
                     id=excluded.id,
                     recording_key=excluded.recording_key,
@@ -169,6 +182,7 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
                     true_peak_dbtp=excluded.true_peak_dbtp,
                     playable=excluded.playable,
                     disabled_reason=excluded.disabled_reason,
+                    last_played_at=COALESCE(tracks.last_played_at, excluded.last_played_at),
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -185,10 +199,11 @@ def scan_music_library(music_dir: Path, db_path: Path) -> ScanSummary:
                     json.dumps({}, ensure_ascii=False),
                     lufs,
                     tp,
-                    4000,
+                    0,  # Strict default: 0ms safe intro until explicitly measured/approved
                     None,
                     is_playable,
                     disabled_reason,
+                    inherited_last_played,
                     now_iso,
                 ),
             )

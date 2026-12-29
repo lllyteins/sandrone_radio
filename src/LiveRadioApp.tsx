@@ -8,25 +8,36 @@ import {
   type LivePublicEvent,
   type LiveScheduleResponse,
 } from './engine/liveClock';
-import {
-  computeTimelineSnapshot,
-  formatStationClock,
-} from './engine/timeline';
+import { computeTimelineSnapshot } from './engine/timeline';
+import { STAGE_MEDIA_CONFIG } from './config/stageMedia';
 import type { ProgrammeDataset, ProgrammeEvent, ViewMode } from './types/radio';
 import { Stage } from './components/Stage';
 import { TopBar } from './components/TopBar';
 import { Caption } from './components/Caption';
-import { LiveReceiver, type SleepTimerMinutes } from './components/LiveReceiver';
+import {
+  LiveReceiver,
+  type RoomAudioSettings,
+  type SleepTimerMinutes,
+} from './components/LiveReceiver';
 import { PanelShell, type MobileSheetState } from './components/PanelShell';
 
-const LIVE_PREFS_KEY = 'sandrone_radio_live_prefs_v1';
+const LIVE_PREFS_KEY = 'sandrone_radio_live_prefs_v2';
 
 interface LiveSavedPrefs {
   volume: number;
   viewMode: ViewMode;
   desktopScheduleOpen: boolean;
   desktopIndexOpen: boolean;
+  roomAudio: RoomAudioSettings;
 }
+
+const DEFAULT_ROOM_AUDIO: RoomAudioSettings = {
+  radioOnly: true,
+  roomVolume: 0.45,
+  foleyEnabled: false,
+  fireAmbienceEnabled: false,
+  keepFireWhenPaused: false,
+};
 
 function loadLivePrefs(): LiveSavedPrefs {
   const defaults: LiveSavedPrefs = {
@@ -34,6 +45,7 @@ function loadLivePrefs(): LiveSavedPrefs {
     viewMode: 'standard',
     desktopScheduleOpen: true,
     desktopIndexOpen: true,
+    roomAudio: DEFAULT_ROOM_AUDIO,
   };
   try {
     const raw = localStorage.getItem(LIVE_PREFS_KEY);
@@ -44,6 +56,7 @@ function loadLivePrefs(): LiveSavedPrefs {
       viewMode: p.viewMode === 'focus' || p.viewMode === 'standard' ? p.viewMode : 'standard',
       desktopScheduleOpen: typeof p.desktopScheduleOpen === 'boolean' ? p.desktopScheduleOpen : true,
       desktopIndexOpen: typeof p.desktopIndexOpen === 'boolean' ? p.desktopIndexOpen : true,
+      roomAudio: { ...DEFAULT_ROOM_AUDIO, ...(p.roomAudio ?? {}) },
     };
   } catch {
     return defaults;
@@ -81,15 +94,42 @@ async function fetchJson<T>(url: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+/**
+ * Format exact Asia/Shanghai station clock from epoch milliseconds.
+ * Never hardcodes 23:12:45 — evening 17:36 displays 17:36:xx!
+ */
+export function formatAsiaShanghaiClock(epochMs: number): { text: string; isNextDay: boolean } {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Shanghai',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    return { text: fmt.format(new Date(epochMs)), isNextDay: false };
+  } catch {
+    const d = new Date(epochMs + 8 * 3600 * 1000);
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    const ss = String(d.getUTCSeconds()).padStart(2, '0');
+    return { text: `${hh}:${mm}:${ss}`, isNextDay: false };
+  }
+}
+
 export function LiveRadioApp() {
   const initialPrefs = useMemo(() => loadLivePrefs(), []);
   const [viewport, setViewport] = useState(getViewportClass);
 
-  // Single persistent <audio> element independent of Stage/panels
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const clockOffsetMsRef = useRef<number>(0);
   const dayStartMsRef = useRef<number>(0);
-  const durationMsRef = useRef<number>(90_000);
+  const durationMsRef = useRef<number>(0);
+  const audioTimeMsRef = useRef<number>(0);
+  const liveClockMsRef = useRef<number>(0);
+  const cuesCoveredUntilMsRef = useRef<number>(-1);
+  const cueReqSeqRef = useRef<number>(0);
+  const activeRevisionRef = useRef<string | null>(null);
 
   const [nowMeta, setNowMeta] = useState<LiveNowResponse | null>(null);
   const [scheduleEvents, setScheduleEvents] = useState<LivePublicEvent[]>([]);
@@ -100,6 +140,8 @@ export function LiveRadioApp() {
   const [audioTimeMs, setAudioTimeMs] = useState(0);
   const [liveClockMs, setLiveClockMs] = useState(0);
   const [volume, setVolume] = useState(initialPrefs.volume);
+  const [isMasterMuted, setIsMasterMuted] = useState(false);
+  const [roomAudio, setRoomAudio] = useState<RoomAudioSettings>(initialPrefs.roomAudio);
   const [sleepMinutes, setSleepMinutes] = useState<SleepTimerMinutes>(0);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -115,6 +157,13 @@ export function LiveRadioApp() {
   const [compactTab, setCompactTab] = useState<'schedule' | 'index'>('schedule');
   const panelTriggerRef = useRef<HTMLButtonElement | null>(null);
 
+  const isPlayingRef = useRef(isPlaying);
+  const isReplayRef = useRef(isReplay);
+  isPlayingRef.current = isPlaying;
+  isReplayRef.current = isReplay;
+  audioTimeMsRef.current = audioTimeMs;
+  liveClockMsRef.current = liveClockMs;
+
   useEffect(() => {
     try {
       const payload: LiveSavedPrefs = {
@@ -122,12 +171,13 @@ export function LiveRadioApp() {
         viewMode: viewMode === 'pure' ? lastNonPureViewRef.current : viewMode,
         desktopScheduleOpen,
         desktopIndexOpen,
+        roomAudio,
       };
       localStorage.setItem(LIVE_PREFS_KEY, JSON.stringify(payload));
     } catch {
       // ignore
     }
-  }, [volume, viewMode, desktopScheduleOpen, desktopIndexOpen]);
+  }, [volume, viewMode, desktopScheduleOpen, desktopIndexOpen, roomAudio]);
 
   useEffect(() => {
     const onResize = () => setViewport(getViewportClass());
@@ -135,31 +185,55 @@ export function LiveRadioApp() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Sync audio volume locally
+  // Apply programme volume & master mute to persistent <audio>
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.volume = volume;
+      audioRef.current.volume = isMasterMuted ? 0 : volume;
+      audioRef.current.muted = isMasterMuted;
     }
-  }, [volume]);
+  }, [volume, isMasterMuted]);
 
+  /**
+   * Fetch cues proactively with monotonic sequence guard so out-of-order responses
+   * NEVER overwrite a newer revision or window.
+   */
   const fetchCuesWindow = useCallback(async (rev: string, centerMs: number) => {
+    const seq = ++cueReqSeqRef.current;
     try {
       const fromMs = Math.max(0, Math.floor(centerMs - 15_000));
-      const toMs = Math.floor(centerMs + 90_000);
-      const res = await fetchJson<{ cues: LiveCueItem[] }>(
+      const toMs = Math.floor(centerMs + 60_000);
+      const res = await fetchJson<{ revision: string; toMs: number; cues: LiveCueItem[] }>(
         `/api/v1/cues?rev=${encodeURIComponent(rev)}&fromMs=${fromMs}&toMs=${toMs}`
       );
+      if (seq !== cueReqSeqRef.current || activeRevisionRef.current !== rev) {
+        return;
+      }
+      cuesCoveredUntilMsRef.current = res.toMs;
       setCues(res.cues);
     } catch {
-      // ignore transient cue fetch failure
+      // ignore transient cue fetch error
     }
   }, []);
 
-  const isPlayingRef = useRef(isPlaying);
-  const isReplayRef = useRef(isReplay);
-  isPlayingRef.current = isPlaying;
-  isReplayRef.current = isReplay;
-  const lastCueFetchMsRef = useRef(0);
+  /**
+   * Load all paginated schedule pages (supports >50 events cleanly across 24h days).
+   */
+  const fetchAllSchedulePages = useCallback(async (serviceDate: string, rev: string) => {
+    const allItems: LivePublicEvent[] = [];
+    let cursor: number | null = 0;
+    let guard = 0;
+    while (cursor !== null && guard < 20) {
+      guard += 1;
+      const page: LiveScheduleResponse = await fetchJson<LiveScheduleResponse>(
+        `/api/v1/schedule?day=${encodeURIComponent(serviceDate)}&rev=${encodeURIComponent(rev)}&cursor=${cursor}&limit=100`
+      );
+      allItems.push(...page.items);
+      cursor = page.nextCursor;
+    }
+    if (activeRevisionRef.current === rev) {
+      setScheduleEvents(allItems);
+    }
+  }, []);
 
   const refreshFromServer = useCallback(
     async (samples = 3) => {
@@ -170,6 +244,7 @@ export function LiveRadioApp() {
         );
         const data = synced.nowData;
         clockOffsetMsRef.current = synced.clockOffsetMs;
+        activeRevisionRef.current = data.revision;
         setNowMeta(data);
         setErrorMessage(null);
 
@@ -182,19 +257,19 @@ export function LiveRadioApp() {
             synced.clockOffsetMs,
             performance.now()
           );
-          setLiveClockMs(Math.round(targetSec * 1000));
+          const targetMs = Math.round(targetSec * 1000);
+          liveClockMsRef.current = targetMs;
+          setLiveClockMs(targetMs);
           if (!isPlayingRef.current && !isReplayRef.current) {
-            setAudioTimeMs(Math.round(targetSec * 1000));
+            audioTimeMsRef.current = targetMs;
+            setAudioTimeMs(targetMs);
           }
 
-          const sched = await fetchJson<LiveScheduleResponse>(
-            `/api/v1/schedule?day=${encodeURIComponent(data.serviceDate ?? '')}&rev=${encodeURIComponent(data.revision)}`
-          );
-          setScheduleEvents(sched.items);
-          lastCueFetchMsRef.current = Date.now();
-          await fetchCuesWindow(data.revision, targetSec * 1000);
+          await fetchAllSchedulePages(data.serviceDate ?? '', data.revision);
+          await fetchCuesWindow(data.revision, targetMs);
         }
       } catch {
+        activeRevisionRef.current = null;
         setNowMeta({
           serverNowMs: Date.now(),
           serviceDate: null,
@@ -212,53 +287,63 @@ export function LiveRadioApp() {
         setErrorMessage('未能连接到电台服务，请检查本地 NAS 服务是否已启动。');
       }
     },
-    [fetchCuesWindow]
+    [fetchAllSchedulePages, fetchCuesWindow]
   );
 
-  // Initial sync on mount
   useEffect(() => {
     void refreshFromServer(3);
   }, [refreshFromServer]);
 
-  // 1Hz station clock + periodic live drift check (ONLY in live sync mode, NEVER in replay)
+  /**
+   * Stable 1Hz station clock & proactive cue renewal:
+   * NEVER depends on `audioTimeMs` so high-frequency `timeupdate` events NEVER tear down the timer!
+   */
   useEffect(() => {
     const id = window.setInterval(() => {
-      if (!nowMeta || nowMeta.mode === 'offline' || !dayStartMsRef.current) return;
+      const rev = activeRevisionRef.current;
+      if (!rev || !dayStartMsRef.current || !durationMsRef.current) return;
+
       const targetSec = computeLiveTargetSec(
         dayStartMsRef.current,
         durationMsRef.current,
         clockOffsetMsRef.current,
         performance.now()
       );
-      setLiveClockMs(Math.round(targetSec * 1000));
+      const targetMs = Math.round(targetSec * 1000);
+      liveClockMsRef.current = targetMs;
+      setLiveClockMs(targetMs);
 
       const audio = audioRef.current;
-      if (!isReplay && isPlaying && audio && audio.readyState >= 2) {
+      if (!isReplayRef.current && isPlayingRef.current && audio && audio.readyState >= 2) {
         const decision = decideDriftAction(audio.currentTime, targetSec);
         if (decision === 'hard-resync' || decision === 'soft-resync') {
           audio.currentTime = targetSec;
-          setAudioTimeMs(Math.round(targetSec * 1000));
+          audioTimeMsRef.current = targetMs;
+          setAudioTimeMs(targetMs);
         }
       }
-      if (!isPlaying && !isReplay) {
-        setAudioTimeMs(Math.round(targetSec * 1000));
+      if (!isPlayingRef.current && !isReplayRef.current) {
+        audioTimeMsRef.current = targetMs;
+        setAudioTimeMs(targetMs);
       }
-      if (nowMeta.revision && Date.now() - lastCueFetchMsRef.current >= 10_000) {
-        lastCueFetchMsRef.current = Date.now();
-        void fetchCuesWindow(nowMeta.revision, isPlaying ? audioTimeMs : targetSec * 1000);
+
+      // Renew cues strictly before server's anti-spoiler cutoff (`toMs`) so there is ZERO gap!
+      const curMs = isPlayingRef.current ? audioTimeMsRef.current : targetMs;
+      if (curMs >= cuesCoveredUntilMsRef.current - 3_000) {
+        void fetchCuesWindow(rev, curMs);
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [nowMeta, isReplay, isPlaying, audioTimeMs, fetchCuesWindow]);
+  }, [fetchCuesWindow]);
 
-  // Visibility / pageshow resync (ONLY in live mode)
+  // Visibility / pageshow resync (ONLY in live sync mode)
   useEffect(() => {
     const onWake = () => {
       if (document.hidden) return;
-      if (!isReplay && nowMeta?.mode !== 'offline') {
+      if (!isReplayRef.current && nowMeta?.mode !== 'offline') {
         void refreshFromServer(1).then(() => {
           const audio = audioRef.current;
-          if (audio && isPlaying && !isReplay && dayStartMsRef.current) {
+          if (audio && isPlayingRef.current && !isReplayRef.current && dayStartMsRef.current) {
             const targetSec = computeLiveTargetSec(
               dayStartMsRef.current,
               durationMsRef.current,
@@ -278,9 +363,9 @@ export function LiveRadioApp() {
       document.removeEventListener('visibilitychange', onWake);
       window.removeEventListener('pageshow', onWake);
     };
-  }, [isReplay, isPlaying, nowMeta?.mode, refreshFromServer]);
+  }, [nowMeta?.mode, refreshFromServer]);
 
-  // Sleep timer countdown
+  // Sleep timer silences ALL 3 buses upon expiration
   useEffect(() => {
     if (sleepMinutes === 0 || sleepRemainingSec === null) return;
     const id = window.setInterval(() => {
@@ -289,6 +374,7 @@ export function LiveRadioApp() {
         if (prev <= 1) {
           audioRef.current?.pause();
           setIsPlaying(false);
+          setIsMasterMuted(true);
           setSleepMinutes(0);
           return null;
         }
@@ -303,26 +389,30 @@ export function LiveRadioApp() {
     const audio = audioRef.current;
     if (!audio) return;
     const onTimeUpdate = () => {
-      setAudioTimeMs(Math.round(audio.currentTime * 1000));
+      const ms = Math.round(audio.currentTime * 1000);
+      audioTimeMsRef.current = ms;
+      setAudioTimeMs(ms);
     };
     const onPlay = () => {
       setIsPlaying(true);
       setErrorMessage(null);
     };
-    const onPause = () => {
-      setIsPlaying(false);
-    };
+    const onPause = () => setIsPlaying(false);
     const onEnded = () => {
-      // For short Stage-A test loops, seamlessly loop to live station clock
-      if (!isReplay && dayStartMsRef.current) {
-        const targetSec = computeLiveTargetSec(
-          dayStartMsRef.current,
-          durationMsRef.current,
-          clockOffsetMsRef.current,
-          performance.now()
-        );
-        audio.currentTime = targetSec;
-        audio.play().catch(() => setIsPlaying(false));
+      if (!isReplayRef.current) {
+        // Refresh from server cleanly for midnight rollover or loop boundary
+        void refreshFromServer(1).then(() => {
+          if (dayStartMsRef.current && audioRef.current) {
+            const targetSec = computeLiveTargetSec(
+              dayStartMsRef.current,
+              durationMsRef.current,
+              clockOffsetMsRef.current,
+              performance.now()
+            );
+            audioRef.current.currentTime = targetSec;
+            audioRef.current.play().catch(() => setIsPlaying(false));
+          }
+        });
       } else {
         setIsPlaying(false);
       }
@@ -343,23 +433,26 @@ export function LiveRadioApp() {
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);
     };
-  }, [isReplay]);
+  }, [refreshFromServer]);
 
   const handleTogglePlay = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || !nowMeta || nowMeta.mode === 'offline' || !nowMeta.mediaUrl) return;
 
     if (!audio.paused) {
-      // Pausing live radio records listen position and enters paused replay mode
       audio.pause();
-      setAudioTimeMs(Math.round(audio.currentTime * 1000));
+      const pausedMs = Math.round(audio.currentTime * 1000);
+      audioTimeMsRef.current = pausedMs;
+      setAudioTimeMs(pausedMs);
       setIsReplay(true);
       setIsPlaying(false);
       return;
     }
 
-    const seekTargetSec = isReplay
-      ? audioTimeMs / 1000
+    if (isMasterMuted) setIsMasterMuted(false);
+
+    const seekTargetSec = isReplayRef.current
+      ? audioTimeMsRef.current / 1000
       : computeLiveTargetSec(
           dayStartMsRef.current,
           durationMsRef.current,
@@ -401,7 +494,7 @@ export function LiveRadioApp() {
       audio.addEventListener('loadedmetadata', onLoaded);
       startPlayback();
     }
-  }, [nowMeta, isReplay, audioTimeMs]);
+  }, [nowMeta, isMasterMuted]);
 
   const handleReturnToLive = useCallback(() => {
     const audio = audioRef.current;
@@ -413,33 +506,48 @@ export function LiveRadioApp() {
       clockOffsetMsRef.current,
       performance.now()
     );
+    const targetMs = Math.round(targetSec * 1000);
     try {
       audio.currentTime = targetSec;
     } catch {
       // ignore
     }
-    setAudioTimeMs(Math.round(targetSec * 1000));
+    audioTimeMsRef.current = targetMs;
+    setAudioTimeMs(targetMs);
     audio.play().catch(() => {
       setErrorMessage('请点击「打开收音机」继续同步收听。');
     });
   }, []);
 
-  const handleSeekReplay = useCallback((ms: number) => {
-    const audio = audioRef.current;
-    const clamped = Math.max(0, Math.min(durationMsRef.current, ms));
-    setIsReplay(true);
-    setAudioTimeMs(clamped);
-    if (audio) {
-      try {
-        audio.currentTime = clamped / 1000;
-      } catch {
-        // ignore
+  /**
+   * Anti-spoiler replay seek: NEVER allows seeking past the current live station position!
+   */
+  const handleSeekReplay = useCallback(
+    (ms: number) => {
+      const maxAllowed = Math.max(0, liveClockMsRef.current);
+      const clamped = Math.max(0, Math.min(maxAllowed, ms));
+      setIsReplay(true);
+      audioTimeMsRef.current = clamped;
+      setAudioTimeMs(clamped);
+      if (audioRef.current) {
+        try {
+          audioRef.current.currentTime = clamped / 1000;
+        } catch {
+          // ignore
+        }
       }
-    }
-  }, []);
+      if (activeRevisionRef.current) {
+        void fetchCuesWindow(activeRevisionRef.current, clamped);
+      }
+    },
+    [fetchCuesWindow]
+  );
 
   const handleJumpToEvent = useCallback(
     (ev: ProgrammeEvent) => {
+      if (ev.startMs > liveClockMsRef.current) {
+        return; // Strictly block jumping to unbroadcast future events
+      }
       handleSeekReplay(ev.startMs);
       const audio = audioRef.current;
       if (audio && audio.paused) {
@@ -456,7 +564,6 @@ export function LiveRadioApp() {
     setSleepRemainingSec(next > 0 ? next * 60 : null);
   }, [sleepMinutes]);
 
-  // Wire Media Session API for lock-screen controls
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
@@ -499,7 +606,6 @@ export function LiveRadioApp() {
     }
   }, [viewport.isDesktopDual, viewport.isMobile, viewport.isShortScreen]);
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -554,16 +660,15 @@ export function LiveRadioApp() {
     handleTogglePlay,
   ]);
 
-  // Build ProgrammeDataset adapter from server schedule & cues for PanelShell / Caption
   const liveDataset: ProgrammeDataset = useMemo(
     () => ({
-      mode: 'sample-90s',
-      namespace: 'smp',
+      mode: 'hour-20261229',
+      namespace: 'hr',
       title: '第七频段 · 家庭电台',
       subtitle: nowMeta?.serviceDate ? `${nowMeta.serviceDate} · 预编排` : '本地电台',
       badge: nowMeta?.mode === 'evergreen' ? '常备节目' : '正在播出',
-      durationMs: nowMeta?.durationMs || 90_000,
-      startClockSeconds: 23 * 3600 + 12 * 60 + 45,
+      durationMs: nowMeta?.durationMs || 0,
+      startClockSeconds: 0,
       segmentBoundariesMs: scheduleEvents.map((e) => e.startMs),
       events: scheduleEvents.map((ev) => ({
         id: ev.id,
@@ -603,7 +708,31 @@ export function LiveRadioApp() {
       : nowMeta?.next ?? null;
 
   const behindMs = Math.max(0, liveClockMs - audioTimeMs);
-  const stationClock = formatStationClock(liveDataset.startClockSeconds, audioTimeMs);
+
+  // True Asia/Shanghai station clock from server dayStartMs + audioTimeMs (never hardcoded 23:12:45!)
+  const stationEpochMs =
+    nowMeta && nowMeta.dayStartMs !== null
+      ? nowMeta.dayStartMs + audioTimeMs
+      : Date.now();
+  const stationClock = formatAsiaShanghaiClock(stationEpochMs);
+
+  // Bus-2 embedded stage audio gating: muted by default, ducks during speech, suppressed in protected windows
+  const stageVariant = viewport.isPortrait ? STAGE_MEDIA_CONFIG.mobile : STAGE_MEDIA_CONFIG.desktop;
+  const inProtectedQuietWindow =
+    (audioTimeMs >= 25_000 && audioTimeMs < 31_000) ||
+    (audioTimeMs >= 64_000 && audioTimeMs < 69_000) ||
+    (audioTimeMs >= 75_000 && audioTimeMs < 81_000);
+  const stageAudioAllowed =
+    !isMasterMuted &&
+    !roomAudio.radioOnly &&
+    roomAudio.foleyEnabled &&
+    stageVariant.audioMode !== 'muted' &&
+    (isPlaying || roomAudio.keepFireWhenPaused) &&
+    !inProtectedQuietWindow;
+  const effectiveStageVol = stageAudioAllowed
+    ? roomAudio.roomVolume * (snapshot.isCaptionVoiceWindow ? 0.35 : 1.0)
+    : 0;
+
   const isBgInert = viewport.isMobile && mobileSheetState === 'full';
   const isCompactAnyOpen = viewport.isMobile ? mobileSheetState !== 'closed' : compactOpen;
 
@@ -613,7 +742,6 @@ export function LiveRadioApp() {
         viewport.isDesktopDual ? 'is-desktop-dual' : viewport.isMobile ? 'is-mobile' : 'is-compact'
       }`}
     >
-      {/* Single persistent audio element decoupled from Stage/panels */}
       <audio
         ref={audioRef}
         src={nowMeta?.mediaUrl ?? undefined}
@@ -626,6 +754,8 @@ export function LiveRadioApp() {
           isPortrait={viewport.isPortrait}
           isPureView={viewMode === 'pure'}
           onExitPureView={handleExitPureView}
+          stageAudioEnabled={stageAudioAllowed}
+          stageAudioVolume={effectiveStageVol}
         />
 
         {viewMode !== 'pure' && (
@@ -658,16 +788,26 @@ export function LiveRadioApp() {
                 currentEvent={currentPublicEvent}
                 nextEvent={nextPublicEvent}
                 currentTimeMs={audioTimeMs}
+                maxSeekMs={liveClockMs}
                 durationMs={nowMeta?.durationMs ?? 0}
                 isSpeaking={isPlaying && snapshot.isCaptionVoiceWindow}
                 volume={volume}
+                isMasterMuted={isMasterMuted}
+                roomAudio={roomAudio}
+                stageAudioMode={stageVariant.audioMode}
+                stageIncludesFire={stageVariant.includesFireAudio}
                 sleepMinutes={sleepMinutes}
                 sleepRemainingSec={sleepRemainingSec}
                 errorMessage={errorMessage}
                 onTogglePlay={handleTogglePlay}
                 onReturnToLive={handleReturnToLive}
                 onSeekReplay={handleSeekReplay}
-                onVolumeChange={setVolume}
+                onVolumeChange={(v) => {
+                  setVolume(v);
+                  if (v > 0 && isMasterMuted) setIsMasterMuted(false);
+                }}
+                onToggleMasterMute={() => setIsMasterMuted((m) => !m)}
+                onUpdateRoomAudio={(patch) => setRoomAudio((prev) => ({ ...prev, ...patch }))}
                 onCycleSleepTimer={handleCycleSleepTimer}
                 onRetryConnection={() => void refreshFromServer(3)}
                 onOpenSchedule={handleToggleTopScheduleButton}
@@ -694,7 +834,7 @@ export function LiveRadioApp() {
         onCloseCompact={handleCloseCompact}
         dataset={liveDataset}
         snapshot={snapshot}
-        currentMode="sample-90s"
+        currentMode="hour-20261229"
         isPlaying={isPlaying}
         isLiveRadio
         isBehindLive={isReplay}

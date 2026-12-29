@@ -9,7 +9,18 @@ from typing import Any
 
 from .db import db_session, init_db
 
-VALID_DAYPARTS = {"overnight", "morning", "daytime", "evening", "late_night"}
+VALID_DAYPARTS = {
+    "dawn",
+    "morning",
+    "noon",
+    "afternoon",
+    "evening",
+    "night",
+    "late_night",
+    # Legacy aliases preserved for backward compatibility
+    "overnight",
+    "daytime",
+}
 
 
 @dataclass

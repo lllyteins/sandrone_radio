@@ -298,12 +298,20 @@ def import_tts_zip(
 
         if int(cues_doc.get("sampleRate", 0)) != EXPECTED_TTS_SAMPLE_RATE:
             raise ValueError(f"cues.json sampleRate must be {EXPECTED_TTS_SAMPLE_RATE}")
-        if "seed" in cues_doc and int(cues_doc["seed"]) != int(manifest["seed"]):
-            raise ValueError(f"Seed mismatch: zip={cues_doc['seed']} vs manifest={manifest['seed']}")
+        if "seed" not in cues_doc or int(cues_doc["seed"]) != int(manifest["seed"]):
+            raise ValueError(f"Seed missing or mismatch: zip={cues_doc.get('seed')} vs manifest={manifest['seed']}")
 
-        publishable = bool(cues_doc.get("publishable", False))
+        raw_publishable = cues_doc.get("publishable")
+        if not isinstance(raw_publishable, bool):
+            raise ValueError("cues.json 'publishable' must be a strict boolean (true/false)")
+        publishable = raw_publishable
         if require_publishable and not publishable:
             raise ValueError("ZIP is marked publishable=false and cannot be promoted to production")
+
+        if cues_doc.get("voice") and str(cues_doc["voice"]) != voice_version:
+            raise ValueError(f"Voice version mismatch: zip={cues_doc['voice']} vs manifest={voice_version}")
+        if not str(cues_doc.get("referenceId") or "").strip():
+            raise ValueError("cues.json missing required referenceId")
 
         raw_cues = cues_doc.get("cues")
         if not isinstance(raw_cues, list) or len(raw_cues) == 0:
@@ -326,11 +334,13 @@ def import_tts_zip(
             if cfile not in zf.namelist():
                 raise ValueError(f"Missing WAV file '{cfile}' referenced by cue '{cid}'")
 
-            # Verify ttsText matches manifest scriptHash if provided
-            if cue.get("ttsText"):
-                got_hash = compute_script_hash(str(cue["ttsText"]))
-                if got_hash != expected_hashes[cid]:
-                    raise ValueError(f"Stale scriptHash for {cid}: text does not match manifest")
+            # Mandatory ttsText hash verification against manifest scriptHash
+            cue_tts = str(cue.get("ttsText") or "").strip()
+            if not cue_tts:
+                raise ValueError(f"Cue '{cid}' missing required ttsText for scriptHash verification")
+            got_hash = compute_script_hash(cue_tts)
+            if got_hash != expected_hashes[cid]:
+                raise ValueError(f"Stale scriptHash for {cid}: text does not match manifest")
 
             wav_bytes = zf.read(cfile)
             dur_ms, peak_db = _validate_pcm16_24k_mono_wav(wav_bytes)
@@ -391,11 +401,11 @@ def import_tts_zip(
                     now_iso,
                 ),
             )
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE plan_lines
                 SET take_id = ?, voice_version = ?, duration_ms = ?, publishable = ?, status = 'voiced'
-                WHERE line_id = ? AND script_hash = ?
+                WHERE line_id = ? AND service_date = ? AND revision = ? AND script_hash = ?
                 """,
                 (
                     item["take_id"],
@@ -403,19 +413,31 @@ def import_tts_zip(
                     item["duration_ms"],
                     1 if publishable else 0,
                     item["line_id"],
+                    service_date,
+                    revision,
                     item["script_hash"],
                 ),
             )
+            if cur.rowcount != 1:
+                raise ValueError(
+                    f"Stale or superseded line '{item['line_id']}' for {service_date}/{revision} (0 rows updated)"
+                )
 
-        remaining = conn.execute(
+        remaining_unvoiced = conn.execute(
             "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND status != 'voiced'",
             (service_date, revision),
         ).fetchone()["n"]
-        all_voiced = remaining == 0
+        remaining_unpublishable = conn.execute(
+            "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND publishable != 1",
+            (service_date, revision),
+        ).fetchone()["n"]
+        all_voiced = remaining_unvoiced == 0
         if all_voiced:
+            # publishable=false takes NEVER promote plan to production 'validated'!
+            next_status = "validated" if remaining_unpublishable == 0 else "preview_voiced"
             conn.execute(
-                "UPDATE day_plans SET status = 'validated', updated_at = ? WHERE service_date = ? AND revision = ?",
-                (now_iso, service_date, revision),
+                "UPDATE day_plans SET status = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+                (next_status, now_iso, service_date, revision),
             )
 
     return ImportSummary(

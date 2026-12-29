@@ -91,8 +91,8 @@ def main(argv: list[str] | None = None) -> int:
     init_db(cfg.db_path)
 
     if args.command == "init-demo":
-        ensure_demo_source_assets(cfg.music_dir, cfg.work_dir)
-        scan_res = scan_music_library(cfg.music_dir, cfg.db_path)
+        assets = ensure_demo_source_assets(None, cfg.work_dir)
+        scan_res = scan_music_library(assets["fixtures_dir"], cfg.db_path)
         add_all_playable_tracks_to_pool(cfg.db_path, "default")
         mix_res = build_demo_90s_broadcast(cfg)
         print(
