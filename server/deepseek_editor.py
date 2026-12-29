@@ -21,8 +21,21 @@ SYSTEM_PROMPT_V1_PATH = PROMPTS_DIR / "system_v1.txt"
 SYSTEM_PROMPT_V2_PATH = PROMPTS_DIR / "system_v2.txt"
 SYSTEM_PROMPT_V3_PATH = PROMPTS_DIR / "system_v3.txt"
 
-ALLOWED_SLOT_KEYS = {"slotId", "decision", "trackId", "teaser", "lines", "direction", "factIds", "memory"}
-ALLOWED_LINE_KEYS = {"displayText", "ttsText"}
+ALLOWED_SLOT_KEYS = {
+    "slotId",
+    "decision",
+    "trackId",
+    "transition",
+    "teaser",
+    "lines",
+    "direction",
+    "factIds",
+    "memory",
+    "requestedOverlapMs",
+    "storyThread",
+    "memoryDelta",
+}
+ALLOWED_LINE_KEYS = {"displayText", "ttsText", "factIds", "pauseAfterMs"}
 BANNED_CLICHES = ("各位听众大家好", "接下来让我们", "亲爱的听众朋友", "欢迎收听本台直播")
 STAGE_DIRECTION_RE = re.compile(r"[\[\]〔〕【】]|（[^）]{1,12}）|\(\d+[:：]\d+\)")
 TIMESTAMP_RE = re.compile(r"\b\d{1,2}:\d{2}(:\d{2})?\b")
@@ -190,6 +203,14 @@ def validate_slot_output(slot_out: Any, spec: dict[str, Any]) -> list[str]:
         for cliché in BANNED_CLICHES:
             if cliché in display_text or cliché in tts_text:
                 errors.append(f"line[{idx}] contains prohibited cliche: {cliché}")
+        if "factIds" in line:
+            lf = line.get("factIds")
+            if not isinstance(lf, list) or any(f not in allowed_facts for f in lf):
+                errors.append(f"line[{idx}] invalid factIds: {lf} not subset of {sorted(allowed_facts)}")
+        if "pauseAfterMs" in line and line.get("pauseAfterMs") is not None:
+            pms = line.get("pauseAfterMs")
+            if not isinstance(pms, int) or isinstance(pms, bool) or pms < 0 or pms > 10000:
+                errors.append(f"line[{idx}] invalid pauseAfterMs: {pms}")
         total_chars += _count_han_and_chars(display_text)
 
     if total_chars > int(spec["maxHan"]):
@@ -791,9 +812,24 @@ def generate_scripts_for_day_plan(
 
             dir_payload = dict(out.get("direction") or {})
             dir_payload["decision"] = out.get("decision", "speak")
+            if out.get("transition"):
+                dir_payload["transition"] = out["transition"]
+            if out.get("requestedOverlapMs") is not None:
+                dir_payload["requestedOverlapMs"] = int(out["requestedOverlapMs"])
             if dir_payload["decision"] == "music_only":
                 lines = []
-            cited_fact_ids = list(out.get("factIds") or [])
+
+            has_per_line_facts = any("factIds" in ln for ln in lines)
+            if has_per_line_facts:
+                agg: list[str] = []
+                for ln in lines:
+                    for fid in ln.get("factIds") or []:
+                        if fid not in agg:
+                            agg.append(fid)
+                cited_fact_ids = agg
+            else:
+                cited_fact_ids = list(out.get("factIds") or [])
+
             conn.execute(
                 """
                 UPDATE plan_events
@@ -824,23 +860,23 @@ def generate_scripts_for_day_plan(
                     (line_id, service_date, revision, sid, l_idx, d_txt, t_txt, s_hash),
                 )
                 conn.execute("DELETE FROM line_fact_refs WHERE line_id = ?", (line_id,))
-                if l_idx == 1 and cited_fact_ids:
-                    for fid in cited_fact_ids:
-                        mf = slot_mf_by_id.get(fid)
-                        fr = fact_by_id.get(fid)
-                        conn.execute(
-                            """
-                            INSERT INTO line_fact_refs (
-                                line_id, fact_version_id, target_music_event_id, scope_kind
-                            ) VALUES (?, ?, ?, ?)
-                            """,
-                            (
-                                line_id,
-                                fid,
-                                mf["targetMusicEventId"] if mf else None,
-                                (mf["scopeKind"] if mf else (fr["scope_kind"] if fr else "station_calendar")),
-                            ),
-                        )
+                line_fids = list(line.get("factIds") or []) if has_per_line_facts else (cited_fact_ids if l_idx == 1 else [])
+                for fid in line_fids:
+                    mf = slot_mf_by_id.get(fid)
+                    fr = fact_by_id.get(fid)
+                    conn.execute(
+                        """
+                        INSERT INTO line_fact_refs (
+                            line_id, fact_version_id, target_music_event_id, scope_kind
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            line_id,
+                            fid,
+                            mf["targetMusicEventId"] if mf else None,
+                            (mf["scopeKind"] if mf else (fr["scope_kind"] if fr else "station_calendar")),
+                        ),
+                    )
                 total_lines += 1
 
         now_iso = datetime.now(timezone.utc).isoformat()

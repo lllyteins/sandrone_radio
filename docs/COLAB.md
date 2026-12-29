@@ -31,11 +31,14 @@
 
 ### 离线契约验证（零凭证、零 GPU）
 ```bash
-RADIO_SERVER_ROOT="$PWD" python tools/tts/test_pipeline.py
+PYTHONPATH="$PWD" RADIO_SERVER_ROOT="$PWD" .venv/bin/python tools/tts/test_pipeline.py
+PYTHONPATH="$PWD" .venv/bin/python tools/tts/test_private_batch.py
+PYTHONPATH="$PWD" .venv/bin/python tools/tts/private_batch.py --help
 # 若有本地实测归档，可附加 RADIO_LAB_ZIP=/path/to/lab.zip
 ```
+> 离线验证需在 `.venv` 中安装 `numpy`、`scipy`、`soundfile`（用于 32 kHz → 24 kHz 参考音重采样单测）。
 
-### NAS 侧提交与幂等取回（需先完成 Colab CLI 与 Drive OAuth 授权）
+### 路径 A · Stock Lab 预览入口（`nas_batch.py`）
 ```bash
 # 1. 在隔离库导出本次预览包（切勿通配历史包）
 python -m server.cli export-tts --date <D> --rev <R> \
@@ -49,3 +52,44 @@ python tools/tts/nas_batch.py submit /exchange/runs \
 # 3. 独立幂等取回与校验（产出 verified-preview/，绝不自动发布）
 python tools/tts/nas_batch.py receive /exchange/runs/<RUN_ID>
 ```
+
+---
+
+## 4. 私有参考语音批处理与本机独立审批（`private_batch.py` · 将来在主人端执行）
+
+- 旧 `nas_batch.py` 入口只认原合成测试参考并产出 `preview`。私有参考路径由 [`tools/tts/private_batch.py`](../tools/tts/private_batch.py) 承担：云端回包始终为 `publishable=false`，**不调用旧 `import-tts`，不修改回包布尔值，也不直接调用 `render`/`publish`**；只有主人本机核对并执行 `approve` 后才写入 `voice_takes` / `tts_reviews` / `tts_review_wavs` 并将日版推进至 `validated`。
+- 私有配置文件存放在仓库以外的主人私有目录（目录 `0700`、文件 `0600`），模板默认关闭且**不是有效授权**。源 WAV 须为 3–12 秒、单声道 PCM16、24 或 32 kHz（上传前自动剥除附加元数据并另算传输摘要；32 kHz 在模型加载前一次性重采样至 24 kHz）：
+
+```json
+{
+  "voiceVersion": "private-owner-v1",
+  "wav": "/private/voice/reference.wav",
+  "referenceId": "REPLACE_WITH_LOCAL_SHA256",
+  "rightsId": "REPLACE_WITH_OWNER_RECORD",
+  "validThrough": "2000-01-01",
+  "enabled": false,
+  "allowColab": false
+}
+```
+
+- **逐步执行（禁止整段串成自动批准脚本）**：
+  ```bash
+  tts() { PYTHONPATH="$PWD" python tools/tts/private_batch.py "$@"; }
+
+  # 1. 导出生产任务包并锁定活跃 run（无待合成行时直接跳过 GPU）
+  tts stage --profile "$PROFILE" --date "$D" --rev "$R" --batch 4
+
+  # 2. 明确开启云处理并提交单卡 T4（不发送本地路径、rightsId 或长期 OAuth）
+  tts submit --profile "$PROFILE" --run "$RUN" --allow-cloud
+
+  # 3. 确认会话释放后独立收件，产出 verified-candidate/ 与 review SHA（不写 DB）
+  tts collect --profile "$PROFILE" --run "$RUN"
+
+  # 4. 人工逐包听审通过后，由受限本机身份提交核对后的 review SHA 授予审批
+  tts approve --profile "$PROFILE" --run "$RUN" --reviewer "$REVIEWER" --review-sha "$REVIEW_SHA"
+  ```
+- **失败处理、遗留会话清理与撤销**：
+  - 同一 `exchange/runs` 单卡互斥；`expected.json` 已存在时拒绝重复提交；下载中断只重跑 `collect`；新建替代 run 须在 `stage` 加 `--replace-run "$OLD_RUN"`，旧结果自动失效。
+  - 宿主异常退出后，独立巡检器可用一次性命令 `tts expire --run "$RUN"` 仅停止超过 95 分钟的同名遗留会话（严禁 `stop --all`）。
+  - 审批撤销统一经 [`revoke_tts_review`](../server/tts_exchange.py) 写入 `tts_review_revocations`，将对应 `voice_takes` 与 `plan_lines` 置为不可播并将未发布日版退回 `awaiting_voice`。
+

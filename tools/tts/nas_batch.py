@@ -42,14 +42,14 @@ def download(client,fid,cap):
             raw.extend(chunk)
         return bytes(raw)
 
-def verify(raw,req,reference):
+def verify(raw,req,reference,*,voice=VOICE):
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         names=z.namelist()
         require(len(set(names))==len(names)==len(req["lines"])+1,"unexpected members")
         require(sum(i.file_size for i in z.infolist())<=LIMIT,"expanded too large")
         require(z.getinfo("cues.json").file_size<1024*1024,"cue sheet too large")
         doc=json.loads(z.read("cues.json"))
-        require(doc["publishable"] is False and doc["voice"]==VOICE and doc["referenceId"]==reference
+        require(doc["publishable"] is False and doc["voice"]==voice and doc["referenceId"]==reference
                 and doc["jobId"]==req["jobId"] and doc["seed"]==req["seed"] and doc["sampleRate"]==24000
                 and doc["requestSha256"]==sha(encode(req)),"wrong identity")
         for i,(cue,row) in enumerate(zip(doc["cues"],req["lines"],strict=True),1):
@@ -60,7 +60,7 @@ def verify(raw,req,reference):
                 n=w.getnframes()
                 require(w.getparams()[:3]==(1,2,24000) and 6000<n<960000 and len(w.readframes(n))==n*2,"bad wav")
 
-def plan(dirs,ref,batch):
+def plan(dirs,ref,batch,*,voice=VOICE):
     require(1<=batch<=32,"use a measured batch <=32")
     run=uuid.uuid4().hex
     packs=[]
@@ -69,7 +69,7 @@ def plan(dirs,ref,batch):
         m=json.loads((folder/"nas_manifest.json").read_bytes())
         req=json.loads((folder/"request.json").read_bytes())
         validate(req)
-        require(m["voiceVersion"]==VOICE and m.get("referenceId") in ("",None,ref),"wrong voice or ref")
+        require(m["voiceVersion"]==voice and m.get("referenceId") in ("",None,ref),"wrong voice or ref")
         require(m["jobId"]==folder.name and re.fullmatch(r"[\w-]+",folder.name),"job mismatch")
         require(m["expectedCount"]==len(req["lines"]) and m["seed"]==req["seed"] and m["gapMs"]==req["gap_ms"]
                 and m["lineHashes"]=={r["id"]:sha(r["text"].strip().encode())[:24] for r in req["lines"]},"manifest mismatch")
@@ -101,20 +101,21 @@ def launch(task,ref,run_dir,call=subprocess.run):
         try:
             cli("new","--gpu","T4",limit=180)
             for src,dst in [(HERE/"tts_batch.py","tts_batch.py"),(HERE/"drive_put.py","drive_put.py"),
-                            (ref,"test-reference-ja.wav"),(path,"task.json")]:
+                            (ref,"reference.wav" if "candidate" in task else "test-reference-ja.wav"),(path,"task.json")]:
                 cli("upload",src,"/content/"+dst)
             cli("exec","--timeout","0","-f",HERE/"run_colab.py",limit=5400)
         finally:
             call(["colab","stop","-s",name],timeout=90,check=True,stdin=subprocess.DEVNULL)
             lease.unlink()
 
-def receive(run_dir,client,get=download):
+def receive(run_dir,client,get=download,*,voice=VOICE):
     spec=json.loads((run_dir/"expected.json").read_bytes())
     done=json.loads(get(client,spec["done"]["id"],1024*1024))
     require(done["publishable"] is False and all(done[k]==spec[k] for k in ("run","serviceDate","revision","referenceId")),
             "receipt mismatch")
     require(len(done["packs"])==len(spec["packs"])>0,"incomplete run")
-    dest=run_dir/"verified-preview"
+    require(("candidate" in spec) == (voice != VOICE), "wrong receiver")
+    dest=run_dir/("verified-preview" if voice==VOICE else "verified-candidate")
     if dest.exists():
         require((dest/"_SUCCESS.json").read_bytes()==encode(done),"receipt changed")
     with tempfile.TemporaryDirectory(dir=run_dir) as root:
@@ -126,7 +127,7 @@ def receive(run_dir,client,get=download):
             name=req["jobId"]+".zip"
             raw=(dest/name).read_bytes() if dest.exists() else get(client,p["id"],item["bytes"])
             require(len(raw)==item["bytes"] and sha(raw)==item["sha256"],"pack hash mismatch")
-            verify(raw,req,spec["referenceId"])
+            verify(raw,req,spec["referenceId"],voice=voice)
             if not dest.exists():(staging/name).write_bytes(raw)
         if not dest.exists():
             (staging/"_SUCCESS.json").write_bytes(encode(done))
