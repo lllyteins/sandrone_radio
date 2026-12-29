@@ -1,4 +1,6 @@
-# 第七频段 Sandrone Radio｜CH 0713 — 第一阶段约束与架构备忘
+# 第七频段 Sandrone Radio｜CH 0713 — 第一阶段约束与架构备忘（已过时 / Superseded）
+
+> **SUPERSEDED**：本文档仅保留第一阶段历史记录。当前权威规范已迁移至 [`PRODUCT.md`](PRODUCT.md)、[`ARCHITECTURE.md`](ARCHITECTURE.md)、[`LIBRARY.md`](LIBRARY.md)、[`EDITORIAL.md`](EDITORIAL.md) 与 [`ROADMAP.md`](ROADMAP.md)。
 
 ## 1. 产品定位与范围
 - 台名：**第七频段**（`SANDRONE RADIO`），台号 `CH 0713`，虚构短波 `SW 7.130 MHz`（非 713 kHz），非官方中文同人。
