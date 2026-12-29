@@ -116,6 +116,8 @@ class DeepSeekConfig:
     api_key: str | None = None
     timeout_sec: float = 45.0
     max_retries: int = 3
+    max_batches: int = 80
+    max_degraded_ratio: float = 0.5
 
 
 def load_deepseek_config() -> DeepSeekConfig:
@@ -698,7 +700,9 @@ def generate_scripts_for_day_plan(
         queue: list[list[dict[str, Any]]] = list(batches)
 
         spoken_slots = 0
+        voluntary_music_only = 0
         degraded = 0
+        degraded_reasons: dict[str, list[str]] = {}
         retried_slots = 0
         total_lines = 0
         previous_summary = ""
@@ -709,6 +713,22 @@ def generate_scripts_for_day_plan(
         batches_executed = 0
 
         while queue:
+            if batches_executed >= cfg.max_batches:
+                for rem_batch in queue:
+                    for s in rem_batch:
+                        degraded += 1
+                        degraded_reasons[s["slotId"]] = [f"batch_budget_exceeded:{cfg.max_batches}"]
+                        resolved[s["slotId"]] = {
+                            "slotId": s["slotId"],
+                            "decision": "music_only",
+                            "trackId": (s.get("nextTrack") or {}).get("id"),
+                            "teaser": "留白给音乐。",
+                            "lines": [],
+                            "direction": {"transition": "clean", "degradedFallback": True, "validationFailed": True},
+                            "factIds": [],
+                            "memory": "",
+                        }
+                break
             batch = queue.pop(0)
             if not batch:
                 continue
@@ -751,19 +771,26 @@ def generate_scripts_for_day_plan(
                 retried_slots += len(failed_specs)
                 retry_payload = {**payload, "slots": failed_specs}
                 raw2, _ = provider_fn(system_prompt, retry_payload, err_map)
-                valid_map2, _ = validate_batch_response(raw2, failed_specs)
+                valid_map2, err_map2 = validate_batch_response(raw2, failed_specs)
                 resolved.update(valid_map2)
 
                 for s in failed_specs:
                     if s["slotId"] not in resolved:
                         degraded += 1
+                        reasons_for_slot = err_map2.get(s["slotId"]) or err_map.get(s["slotId"]) or ["validation_failed"]
+                        degraded_reasons[s["slotId"]] = list(reasons_for_slot)
                         resolved[s["slotId"]] = {
                             "slotId": s["slotId"],
                             "decision": "music_only",
                             "trackId": (s.get("nextTrack") or {}).get("id"),
                             "teaser": "留白给音乐。",
                             "lines": [],
-                            "direction": {"transition": "clean", "degradedFallback": True},
+                            "direction": {
+                                "transition": "clean",
+                                "degradedFallback": True,
+                                "validationFailed": True,
+                                "failureReasons": list(reasons_for_slot),
+                            },
                             "factIds": [],
                             "memory": "",
                         }
@@ -789,8 +816,11 @@ def generate_scripts_for_day_plan(
             sid = spec["slotId"]
             out = resolved[sid]
             lines = out.get("lines") or []
+            out_dir = out.get("direction") or {}
             if out["decision"] == "speak" and lines:
                 spoken_slots += 1
+            elif out["decision"] == "music_only" and not out_dir.get("validationFailed") and not out_dir.get("degradedFallback"):
+                voluntary_music_only += 1
 
             conn.execute(
                 "DELETE FROM plan_lines WHERE service_date = ? AND revision = ? AND event_id = ? AND status != 'voiced'",
@@ -880,9 +910,36 @@ def generate_scripts_for_day_plan(
                 total_lines += 1
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        total_attempted = len(slot_specs)
+        degraded_ratio = (degraded / total_attempted) if total_attempted > 0 else 0.0
+        exceeded_failure_gate = (
+            total_attempted > 0
+            and degraded > 0
+            and (
+                (spoken_slots == 0 and voluntary_music_only == 0)
+                or degraded_ratio > cfg.max_degraded_ratio
+            )
+        )
+        next_plan_status = "script_failed" if exceeded_failure_gate else "scripted"
+        existing_summary = json.loads(plan["summary_json"] or "{}")
+        existing_summary["editorialReport"] = {
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "promptVersion": "system_v3",
+            "totalSlots": total_attempted,
+            "spokenSlots": spoken_slots,
+            "voluntaryMusicOnly": voluntary_music_only,
+            "degradedValidationFailures": degraded,
+            "retriedSlots": retried_slots,
+            "batchesExecuted": batches_executed,
+            "maxBatchesBudget": cfg.max_batches,
+            "blockedByFailureGate": exceeded_failure_gate,
+            "failureReasons": degraded_reasons,
+            "updatedAt": now_iso,
+        }
         conn.execute(
-            "UPDATE day_plans SET status = 'scripted', updated_at = ? WHERE service_date = ? AND revision = ?",
-            (now_iso, service_date, revision),
+            "UPDATE day_plans SET status = ?, summary_json = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+            (next_plan_status, json.dumps(existing_summary, ensure_ascii=False), now_iso, service_date, revision),
         )
 
     return ScriptGenerationReport(

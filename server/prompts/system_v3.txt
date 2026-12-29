@@ -5,4 +5,29 @@
 2. 专辑级背景不得冒充单曲剧情或游戏出场场景；原始歌词全文不作为素材。
 3. 仅当 greetingAllowed 为真时允许简短问候；仅当 exactTimeAllowed 为真时允许精确报分钟；连续两段避免使用 avoidOpenings 中的开头。
 4. 无法安全写出合适内容时，返回 decision="music_only" 且 lines=[]。
-5. 只输出严格 JSON 对象，字段包含 slotId、decision、transition、teaser、lines[{displayText,ttsText,factIds,pauseAfterMs}]、requestedOverlapMs、storyThread、memoryDelta。
+5. 只输出严格 JSON 对象，顶层必须且只能是 `{"slots": [...]}`；`slots` 数组必须包含本次请求中每一个 `slotId` 且恰好出现一次，每个元素字段包含 `slotId`、`decision`、`transition`、`teaser`、`lines[{displayText,ttsText,factIds,pauseAfterMs}]`、`requestedOverlapMs`、`storyThread`、`memoryDelta`。
+
+输出示例：
+```json
+{
+  "slots": [
+    {
+      "slotId": "L01",
+      "decision": "speak",
+      "transition": "preannounce",
+      "teaser": "名单里的哨笛",
+      "lines": [
+        {
+          "displayText": "刚才多看了一眼演奏名单，竖琴旁边居然还有一支哨笛。",
+          "ttsText": "刚才多看了一眼演奏名单，竖琴旁边居然还有一支哨笛。",
+          "factIds": ["fr-example-01"],
+          "pauseAfterMs": 320
+        }
+      ],
+      "requestedOverlapMs": 0,
+      "storyThread": null,
+      "memoryDelta": []
+    }
+  ]
+}
+```

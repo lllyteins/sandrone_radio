@@ -48,7 +48,10 @@ def _hash_model_settings(model_settings: dict[str, Any]) -> str:
 def _finalize_plan_voice_status(conn, service_date: str, revision: str, now_iso: str) -> tuple[bool, str]:
     """
     Recompute day_plans.status from actual plan_lines state:
-    - All lines voiced & publishable=1 (or 0 lines) -> 'validated'
+    - If plan is 'script_failed' -> NEVER promote to 'validated'
+    - If 0 lines exist ONLY because speech slots failed editorial validation (degradedFallback / validationFailed)
+      -> keep/mark 'script_failed' and NEVER promote to 'validated'
+    - Legitimate pure-music plan (voluntary music_only or 0 speech budget) or all lines voiced & publishable=1 -> 'validated'
     - All lines voiced but >=1 preview (publishable=0) -> 'preview_voiced'
     - Any line still pending_voice -> 'awaiting_voice'
     Never downgrades an already 'ready' or 'published' plan!
@@ -59,7 +62,13 @@ def _finalize_plan_voice_status(conn, service_date: str, revision: str, now_iso:
     ).fetchone()
     if not plan or plan["status"] in ("ready", "published"):
         return True, (str(plan["status"]) if plan else "missing")
+    if plan["status"] == "script_failed":
+        return False, "script_failed"
 
+    total_lines = conn.execute(
+        "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ?",
+        (service_date, revision),
+    ).fetchone()["n"]
     unvoiced = conn.execute(
         "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND status != 'voiced'",
         (service_date, revision),
@@ -68,6 +77,23 @@ def _finalize_plan_voice_status(conn, service_date: str, revision: str, now_iso:
         "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND publishable != 1",
         (service_date, revision),
     ).fetchone()["n"]
+
+    if total_lines == 0:
+        ev_dirs = conn.execute(
+            "SELECT direction_json FROM plan_events WHERE service_date = ? AND revision = ? AND kind IN ('L', 'P')",
+            (service_date, revision),
+        ).fetchall()
+        has_degraded_failure = any(
+            bool(json.loads(r["direction_json"] or "{}").get("validationFailed"))
+            or bool(json.loads(r["direction_json"] or "{}").get("degradedFallback"))
+            for r in ev_dirs
+        )
+        if has_degraded_failure:
+            conn.execute(
+                "UPDATE day_plans SET status = 'script_failed', updated_at = ? WHERE service_date = ? AND revision = ?",
+                (now_iso, service_date, revision),
+            )
+            return False, "script_failed"
 
     if unvoiced == 0:
         new_status = "validated" if unpublishable == 0 else "preview_voiced"
