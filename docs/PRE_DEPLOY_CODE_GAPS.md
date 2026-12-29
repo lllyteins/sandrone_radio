@@ -47,7 +47,7 @@
 - **验收回归**：旧 `trk-*` 多池/禁播/收藏/权重/历史迁移 + 幂等重跑 + 同路径换内容不继承 + 部分缺失/副本切换/恢复对齐 + 未挂载 `aborted_unmounted` 中止下游。
 
 ### T2 · 修复 R3（严格容量按时段硬校验与默认严格配置）
-- **状态**：`[ ] 待开始`
+- **状态**：`[x] 已完成`（回归：`tests_py/test_issue1_r3_strict_capacity.py`）
 - **关联**：Issue #1 `R3`
 - **代码定位**：`server/scheduler.py`（L386–418 冷却放宽、L690–710 容量分析）、`server/worker.py`、`docker-compose.yml`、`.env.example`
 - **改造内容**：
