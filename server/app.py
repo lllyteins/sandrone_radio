@@ -298,11 +298,14 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
     ):
         now_ms = clock_fn()
         pub = _load_active_published(cfg, now_ms)
-        if not pub:
-            raise HTTPException(status_code=404, detail="no_published_broadcast")
+        if day and rev:
+            svc_date, revision = day, rev
+        else:
+            if not pub:
+                raise HTTPException(status_code=404, detail="no_published_broadcast")
+            svc_date = day or pub["service_date"]
+            revision = rev or pub["revision"]
 
-        svc_date = day or pub["service_date"]
-        revision = rev or pub["revision"]
         if not SAFE_SEGMENT_RE.match(svc_date) or not SAFE_SEGMENT_RE.match(revision):
             raise HTTPException(status_code=400, detail="invalid_identifier")
         if not _is_visible_published(svc_date, revision, now_ms):
@@ -313,11 +316,19 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
             raise HTTPException(status_code=404, detail="manifest_not_found")
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        # Project past service dates as fully aired (never apply today's offset to yesterday!)
-        if svc_date != "evergreen" and pub["service_date"] != "evergreen" and svc_date < pub["service_date"]:
+        today_str = datetime.fromtimestamp(now_ms / 1000.0, tz=ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d")
+        # Project past service dates as fully aired even when today is offline or evergreen!
+        if svc_date != "evergreen" and svc_date < today_str:
             offset_ms = int(manifest["durationMs"])
-        else:
+        elif pub is not None and pub["service_date"] == svc_date and pub["revision"] == revision:
             _, _, offset_ms = _compute_cycle_window(pub, now_ms)
+        else:
+            dur_ms = max(1, int(manifest.get("durationMs") or 1))
+            if svc_date == "evergreen":
+                offset_ms = now_ms % dur_ms
+            else:
+                day_start = int(manifest.get("dayStartMs") or 0)
+                offset_ms = max(0, min(dur_ms, now_ms - day_start))
         raw_events = manifest.get("events", [])
 
         projected: list[dict[str, Any]] = []
@@ -361,11 +372,14 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
     ):
         now_ms = clock_fn()
         pub = _load_active_published(cfg, now_ms)
-        if not pub:
-            raise HTTPException(status_code=404, detail="no_published_broadcast")
+        if day and rev:
+            svc_date, revision = day, rev
+        else:
+            if not pub:
+                raise HTTPException(status_code=404, detail="no_published_broadcast")
+            svc_date = day or pub["service_date"]
+            revision = rev or pub["revision"]
 
-        svc_date = day or pub["service_date"]
-        revision = rev or pub["revision"]
         if not SAFE_SEGMENT_RE.match(svc_date) or not SAFE_SEGMENT_RE.match(revision):
             raise HTTPException(status_code=400, detail="invalid_identifier")
         if not _is_visible_published(svc_date, revision, now_ms):
@@ -376,11 +390,19 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
             raise HTTPException(status_code=404, detail="cues_not_found")
 
         data = json.loads(cues_path.read_text(encoding="utf-8"))
-        # For a past service_date (replay), allow full duration; for active service_date, enforce anti-spoiler ceiling
-        if svc_date != "evergreen" and pub["service_date"] != "evergreen" and svc_date < pub["service_date"]:
+        today_str = datetime.fromtimestamp(now_ms / 1000.0, tz=ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d")
+        # For a past service_date (replay), allow full duration even when today is offline or evergreen!
+        if svc_date != "evergreen" and svc_date < today_str:
             allowed_ceiling_ms = min(toMs, int(data.get("durationMs") or toMs))
-        else:
+        elif pub is not None and pub["service_date"] == svc_date and pub["revision"] == revision:
             _, _, offset_ms = _compute_cycle_window(pub, now_ms)
+            allowed_ceiling_ms = min(toMs, offset_ms + 5_000)
+        else:
+            dur_ms = max(1, int(data.get("durationMs") or 1))
+            if svc_date == "evergreen":
+                offset_ms = now_ms % dur_ms
+            else:
+                offset_ms = dur_ms
             allowed_ceiling_ms = min(toMs, offset_ms + 5_000)
 
         matched = []
