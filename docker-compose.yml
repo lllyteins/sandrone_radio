@@ -54,6 +54,7 @@ services:
       DEEPSEEK_API_KEY_FILE: "/run/secrets/deepseek_api_key"
       RADIO_WORKER_POOL_ID: "${RADIO_WORKER_POOL_ID:-default}"
       RADIO_WORKER_INTERVAL_SEC: "${RADIO_WORKER_INTERVAL_SEC:-300}"
+      RADIO_WORKER_STRICT_CAPACITY: "${RADIO_WORKER_STRICT_CAPACITY:-true}"
     volumes:
       # Owner's personal music library is strictly read-only
       - ${RADIO_HOST_MUSIC:-./runtime/music}:/music:ro

@@ -124,7 +124,7 @@ def worker_tick(
     eff_strict_cap = (
         strict_capacity
         if strict_capacity is not None
-        else os.environ.get("RADIO_WORKER_STRICT_CAPACITY", "0").strip().lower() in ("1", "true", "yes")
+        else os.environ.get("RADIO_WORKER_STRICT_CAPACITY", "1").strip().lower() in ("1", "true", "yes")
     )
 
     hb_file = config.state_dir / "worker_heartbeat.txt"
