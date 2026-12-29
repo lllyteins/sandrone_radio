@@ -16,10 +16,15 @@ describe('Iter 06 frontend regressions: true station clock, media manifest, and 
     expect(formatAsiaShanghaiClock(epochMs).text).toBe('17:36:15');
   });
 
-  it('stage media manifest keeps unverified 10s debug MP4s muted by default on /', () => {
+  it('stage media manifest keeps unverified firelight-30-v1 MP4s muted by default on / and marks includesFireAudio=true', () => {
+    expect(STAGE_MEDIA_CONFIG.desktop.version).toBe('firelight-30-v1');
+    expect(STAGE_MEDIA_CONFIG.mobile.version).toBe('firelight-30-v1');
+    expect(STAGE_MEDIA_CONFIG.desktop.expectedVideoDurationSec).toBe(30);
+    expect(STAGE_MEDIA_CONFIG.mobile.expectedVideoDurationSec).toBe(30);
     expect(STAGE_MEDIA_CONFIG.desktop.audioMode).toBe('muted');
     expect(STAGE_MEDIA_CONFIG.mobile.audioMode).toBe('muted');
-    expect(STAGE_MEDIA_CONFIG.desktop.includesFireAudio).toBe(false);
+    expect(STAGE_MEDIA_CONFIG.desktop.includesFireAudio).toBe(true);
+    expect(STAGE_MEDIA_CONFIG.mobile.includesFireAudio).toBe(true);
   });
 
   it('/demo provides isolated video audio audition controls without auto-unmuting initially', () => {

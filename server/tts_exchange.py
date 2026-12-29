@@ -64,12 +64,14 @@ def export_tts_packages(
     model_settings: dict[str, Any] | None = None,
     seed: int = 713,
     gap_ms: int = 480,
+    reference_id: str | None = None,
+    allow_preview_cache: bool = False,
 ) -> ExportSummary:
     """
     Export pending TTS lines for (service_date, revision) into Colab-compatible task packs:
-    - First links any already-cached voice_takes matching (script_hash, voice_version, model_settings_hash).
+    - Links cached voice_takes matching (script_hash, voice_version, model_settings_hash).
+      By default ONLY reuses publishable=1 takes so preview takes NEVER hijack production!
     - Batches remaining lines (<= 100 lines/pack, <= 90 chars/line, no '|' or newline).
-    - Writes request.json, lines.txt, and NAS-side nas_manifest.json per pack.
     """
     init_db(db_path)
     settings = model_settings or {"model": "Qwen3-TTS-1.7B-Base", "language": "Chinese", "streaming": False}
@@ -90,14 +92,20 @@ def export_tts_packages(
 
         for r in rows:
             row = dict(r)
-            if row["status"] == "voiced" and row["take_id"]:
+            if row["status"] == "voiced" and row["take_id"] and (allow_preview_cache or row["publishable"] == 1):
                 continue
 
             cache_key = compute_voice_cache_key(row["script_hash"], voice_version, settings_hash)
-            cached = conn.execute(
-                "SELECT * FROM voice_takes WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
+            if allow_preview_cache:
+                cached = conn.execute(
+                    "SELECT * FROM voice_takes WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+            else:
+                cached = conn.execute(
+                    "SELECT * FROM voice_takes WHERE cache_key = ? AND publishable = 1",
+                    (cache_key,),
+                ).fetchone()
             if cached:
                 conn.execute(
                     """
@@ -161,6 +169,7 @@ def export_tts_packages(
             "serviceDate": service_date,
             "revision": revision,
             "voiceVersion": voice_version,
+            "referenceId": reference_id,
             "modelSettings": settings,
             "modelSettingsHash": settings_hash,
             "seed": seed,
@@ -308,10 +317,15 @@ def import_tts_zip(
         if require_publishable and not publishable:
             raise ValueError("ZIP is marked publishable=false and cannot be promoted to production")
 
-        if cues_doc.get("voice") and str(cues_doc["voice"]) != voice_version:
-            raise ValueError(f"Voice version mismatch: zip={cues_doc['voice']} vs manifest={voice_version}")
-        if not str(cues_doc.get("referenceId") or "").strip():
+        got_voice = str(cues_doc.get("voice") or "").strip()
+        if not got_voice or got_voice != voice_version:
+            raise ValueError(f"Voice version missing or mismatch: zip={got_voice!r} vs manifest={voice_version!r}")
+        got_ref = str(cues_doc.get("referenceId") or "").strip()
+        if not got_ref:
             raise ValueError("cues.json missing required referenceId")
+        expected_ref = str(manifest.get("referenceId") or "").strip()
+        if expected_ref and got_ref != expected_ref:
+            raise ValueError(f"referenceId mismatch: zip={got_ref!r} vs manifest={expected_ref!r}")
 
         raw_cues = cues_doc.get("cues")
         if not isinstance(raw_cues, list) or len(raw_cues) == 0:

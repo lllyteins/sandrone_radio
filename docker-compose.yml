@@ -59,4 +59,12 @@ services:
       - ${RADIO_HOST_WORK:-./runtime/work}:/work
       - ${RADIO_HOST_BROADCAST:-./runtime/broadcast}:/broadcast
       - ${RADIO_HOST_EXCHANGE:-./runtime/exchange}:/exchange
+      # Opt-in DeepSeek secret mount (NOT mounted by default; uncomment when DEEPSEEK_PROVIDER=deepseek):
+      # - ./secrets/deepseek_api_key:/run/secrets/deepseek_api_key:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /state/worker_heartbeat.txt && find /state/worker_heartbeat.txt -mmin -15 | grep -q ."]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     # No exposed ports on worker; all admin tasks run via `docker compose exec radio-worker python -m server.cli ...`

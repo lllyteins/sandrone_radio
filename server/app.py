@@ -327,6 +327,7 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
 
     @app.get("/api/v1/cues")
     def get_cues(
+        day: str | None = Query(default=None),
         rev: str | None = Query(default=None),
         fromMs: int = Query(default=0, ge=0),
         toMs: int = Query(default=90_000, ge=0),
@@ -336,25 +337,27 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
         if not pub:
             raise HTTPException(status_code=404, detail="no_published_broadcast")
 
+        svc_date = day or pub["service_date"]
         revision = rev or pub["revision"]
-        if not SAFE_SEGMENT_RE.match(revision):
-            raise HTTPException(status_code=400, detail="invalid_revision")
+        if not SAFE_SEGMENT_RE.match(svc_date) or not SAFE_SEGMENT_RE.match(revision):
+            raise HTTPException(status_code=400, detail="invalid_identifier")
 
-        cues_path = cfg.broadcast_dir / pub["service_date"] / revision / "cues.json"
+        cues_path = cfg.broadcast_dir / svc_date / revision / "cues.json"
         if not cues_path.is_file():
             raise HTTPException(status_code=404, detail="cues_not_found")
 
         data = json.loads(cues_path.read_text(encoding="utf-8"))
-        _, _, offset_ms = _compute_cycle_window(pub, now_ms)
-
-        # Anti-spoiler ceiling: never serve future transcript lines beyond current broadcast + small 5s buffer
-        allowed_ceiling_ms = min(toMs, offset_ms + 5_000)
+        # For a past service_date (replay), allow full duration; for active service_date, enforce anti-spoiler ceiling
+        if svc_date < pub["service_date"]:
+            allowed_ceiling_ms = min(toMs, int(data.get("durationMs") or toMs))
+        else:
+            _, _, offset_ms = _compute_cycle_window(pub, now_ms)
+            allowed_ceiling_ms = min(toMs, offset_ms + 5_000)
 
         matched = []
         for cue in data.get("cues", []):
             c_start = int(cue["startMs"])
             c_hide = int(cue["hideMs"])
-            # Include any cue active inside [fromMs, allowed_ceiling_ms), including cues that started before fromMs
             if c_hide > fromMs and c_start <= allowed_ceiling_ms:
                 matched.append(
                     {
@@ -369,7 +372,7 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
 
         return JSONResponse(
             content={
-                "serviceDate": pub["service_date"],
+                "serviceDate": svc_date,
                 "revision": revision,
                 "fromMs": fromMs,
                 "toMs": allowed_ceiling_ms,

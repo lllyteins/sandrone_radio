@@ -110,82 +110,72 @@ export function LiveReceiver({
           <div className="tts-popover__head">
             <div className="tts-popover__title-group">
               <span className="tts-popover__badge">房间声景</span>
-              <span className="tts-popover__voice">
-                {stageAudioMode === 'muted'
-                  ? '当前调试画面静音（仅电台主带）'
+            <span className="tts-popover__voice">
+              {stageAudioMode === 'muted'
+                ? '当前画面静音（请先在 /demo 试听确认）'
+                : stageIncludesFire
+                  ? '随画房间声（含炉火与动作）'
                   : '随画动作声可用'}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="tts-popover__close"
-              onClick={() => setShowRoomPopover(false)}
-            >
-              收起
-            </button>
+            </span>
           </div>
-
-          <div className="tts-popover__controls">
-            <button
-              type="button"
-              className={`tts-btn ${roomAudio.radioOnly ? 'is-active' : ''}`}
-              onClick={() => onUpdateRoomAudio({ radioOnly: !roomAudio.radioOnly })}
-              aria-pressed={roomAudio.radioOnly}
-            >
-              {roomAudio.radioOnly ? '仅听电台（已开启）' : '仅听电台'}
-            </button>
-
-            <label className="volume-control" aria-label="房间音量">
-              <span className="volume-control__label">房间</span>
-              <input
-                type="range"
-                className="volume-control__slider"
-                min={0}
-                max={1}
-                step={0.05}
-                disabled={roomAudio.radioOnly || isMasterMuted}
-                value={roomAudio.roomVolume}
-                onChange={(e) => onUpdateRoomAudio({ roomVolume: Number(e.target.value) })}
-                aria-label="房间音量调节"
-              />
-            </label>
-
-            <button
-              type="button"
-              className={`tts-btn ${!roomAudio.radioOnly && roomAudio.foleyEnabled ? 'is-active' : ''}`}
-              disabled={roomAudio.radioOnly || stageAudioMode === 'muted'}
-              onClick={() => onUpdateRoomAudio({ foleyEnabled: !roomAudio.foleyEnabled })}
-              aria-pressed={roomAudio.foleyEnabled}
-            >
-              随画动作
-            </button>
-
-            <button
-              type="button"
-              className={`tts-btn ${!roomAudio.radioOnly && roomAudio.fireAmbienceEnabled ? 'is-active' : ''}`}
-              disabled={roomAudio.radioOnly || stageIncludesFire}
-              onClick={() =>
-                onUpdateRoomAudio({ fireAmbienceEnabled: !roomAudio.fireAmbienceEnabled })
-              }
-              aria-pressed={roomAudio.fireAmbienceEnabled}
-              title={stageIncludesFire ? '成片已含炉火声，已禁用重复炉火底' : '独立炉火环境底'}
-            >
-              {stageIncludesFire ? '炉火（随片）' : '炉火环境'}
-            </button>
-
-            <button
-              type="button"
-              className={`tts-btn ${roomAudio.keepFireWhenPaused ? 'is-active' : ''}`}
-              disabled={roomAudio.radioOnly}
-              onClick={() =>
-                onUpdateRoomAudio({ keepFireWhenPaused: !roomAudio.keepFireWhenPaused })
-              }
-              aria-pressed={roomAudio.keepFireWhenPaused}
-            >
-              暂停留炉火
-            </button>
-          </div>
+          <button
+            type="button"
+            className="tts-popover__close"
+            onClick={() => setShowRoomPopover(false)}
+          >
+            收起
+          </button>
         </div>
+
+        <div className="tts-popover__controls">
+          <button
+            type="button"
+            className={`tts-btn ${roomAudio.radioOnly ? 'is-active' : ''}`}
+            onClick={() => onUpdateRoomAudio({ radioOnly: !roomAudio.radioOnly })}
+            aria-pressed={roomAudio.radioOnly}
+          >
+            {roomAudio.radioOnly ? '仅听电台（已开启）' : '仅听电台'}
+          </button>
+
+          <label className="volume-control" aria-label="房间音量">
+            <span className="volume-control__label">房间</span>
+            <input
+              type="range"
+              className="volume-control__slider"
+              min={0}
+              max={1}
+              step={0.05}
+              disabled={roomAudio.radioOnly || isMasterMuted || stageAudioMode === 'muted'}
+              value={roomAudio.roomVolume}
+              onChange={(e) => onUpdateRoomAudio({ roomVolume: Number(e.target.value) })}
+              aria-label="房间音量调节"
+            />
+          </label>
+
+          <button
+            type="button"
+            className={`tts-btn ${!roomAudio.radioOnly && roomAudio.foleyEnabled ? 'is-active' : ''}`}
+            disabled={roomAudio.radioOnly || stageAudioMode === 'muted'}
+            onClick={() => onUpdateRoomAudio({ foleyEnabled: !roomAudio.foleyEnabled })}
+            aria-pressed={roomAudio.foleyEnabled}
+          >
+            {stageIncludesFire ? '随画房间声' : '随画动作'}
+          </button>
+
+          <button
+            type="button"
+            className={`tts-btn ${roomAudio.keepFireWhenPaused ? 'is-active' : ''}`}
+            disabled={roomAudio.radioOnly || stageAudioMode === 'muted'}
+            onClick={() =>
+              onUpdateRoomAudio({ keepFireWhenPaused: !roomAudio.keepFireWhenPaused })
+            }
+            aria-pressed={roomAudio.keepFireWhenPaused}
+            title="暂停节目时是否保留整段随画房间声"
+          >
+            暂停保留房间声
+          </button>
+        </div>
+      </div>
       )}
 
       <div className="receiver-panel">

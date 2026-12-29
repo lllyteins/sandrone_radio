@@ -43,8 +43,9 @@ function loadLivePrefs(): LiveSavedPrefs {
   const defaults: LiveSavedPrefs = {
     volume: 0.85,
     viewMode: 'standard',
-    desktopScheduleOpen: true,
-    desktopIndexOpen: true,
+    // Default collapsed to edge tabs on first visit so character, book, and fireplace flame stay unobstructed
+    desktopScheduleOpen: false,
+    desktopIndexOpen: false,
     roomAudio: DEFAULT_ROOM_AUDIO,
   };
   try {
@@ -54,8 +55,8 @@ function loadLivePrefs(): LiveSavedPrefs {
     return {
       volume: typeof p.volume === 'number' ? Math.max(0, Math.min(1, p.volume)) : 0.85,
       viewMode: p.viewMode === 'focus' || p.viewMode === 'standard' ? p.viewMode : 'standard',
-      desktopScheduleOpen: typeof p.desktopScheduleOpen === 'boolean' ? p.desktopScheduleOpen : true,
-      desktopIndexOpen: typeof p.desktopIndexOpen === 'boolean' ? p.desktopIndexOpen : true,
+      desktopScheduleOpen: typeof p.desktopScheduleOpen === 'boolean' ? p.desktopScheduleOpen : false,
+      desktopIndexOpen: typeof p.desktopIndexOpen === 'boolean' ? p.desktopIndexOpen : false,
       roomAudio: { ...DEFAULT_ROOM_AUDIO, ...(p.roomAudio ?? {}) },
     };
   } catch {
@@ -130,6 +131,14 @@ export function LiveRadioApp() {
   const cuesCoveredUntilMsRef = useRef<number>(-1);
   const cueReqSeqRef = useRef<number>(0);
   const activeRevisionRef = useRef<string | null>(null);
+  const activeServiceDateRef = useRef<string | null>(null);
+  const activeProgrammeKeyRef = useRef<string | null>(null);
+  const playGenRef = useRef<number>(0);
+  const nextDayPrefetchedForRef = useRef<string | null>(null);
+  const nextDayMetaRef = useRef<LiveNowResponse | null>(null);
+  const sleepDeadlineMsRef = useRef<number | null>(null);
+  const sleepGenRef = useRef<number>(0);
+  const lastEventIdRef = useRef<string | null>(null);
 
   const [nowMeta, setNowMeta] = useState<LiveNowResponse | null>(null);
   const [scheduleEvents, setScheduleEvents] = useState<LivePublicEvent[]>([]);
@@ -142,6 +151,9 @@ export function LiveRadioApp() {
   const [volume, setVolume] = useState(initialPrefs.volume);
   const [isMasterMuted, setIsMasterMuted] = useState(false);
   const [roomAudio, setRoomAudio] = useState<RoomAudioSettings>(initialPrefs.roomAudio);
+  // Session-only user gesture authorization: saved prefs NEVER unmute video on reload before an explicit click!
+  const [hasUserAudioGesture, setHasUserAudioGesture] = useState(false);
+  const [videoResumeTrigger, setVideoResumeTrigger] = useState(0);
   const [sleepMinutes, setSleepMinutes] = useState<SleepTimerMinutes>(0);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -193,19 +205,39 @@ export function LiveRadioApp() {
     }
   }, [volume, isMasterMuted]);
 
+  const checkSleepDeadline = useCallback(() => {
+    const deadline = sleepDeadlineMsRef.current;
+    if (deadline === null) return false;
+    const remMs = deadline - Date.now();
+    if (remMs <= 0) {
+      sleepDeadlineMsRef.current = null;
+      sleepGenRef.current += 1;
+      audioRef.current?.pause();
+      setIsPlaying(false);
+      setIsMasterMuted(true);
+      setSleepMinutes(0);
+      setSleepRemainingSec(null);
+      return true;
+    }
+    setSleepRemainingSec(Math.ceil(remMs / 1000));
+    return false;
+  }, []);
+
   /**
-   * Fetch cues proactively with monotonic sequence guard so out-of-order responses
-   * NEVER overwrite a newer revision or window.
+   * Fetch cues proactively with composite identity (serviceDate|revision|playGen) & sequence guard
+   * so out-of-order responses or same-name `r001` across consecutive days NEVER collide.
    */
-  const fetchCuesWindow = useCallback(async (rev: string, centerMs: number) => {
+  const fetchCuesWindow = useCallback(async (serviceDate: string, rev: string, centerMs: number) => {
     const seq = ++cueReqSeqRef.current;
+    const reqKey = `${serviceDate}|${rev}|${playGenRef.current}`;
     try {
       const fromMs = Math.max(0, Math.floor(centerMs - 15_000));
       const toMs = Math.floor(centerMs + 60_000);
+      const dayParam = serviceDate ? `day=${encodeURIComponent(serviceDate)}&` : '';
       const res = await fetchJson<{ revision: string; toMs: number; cues: LiveCueItem[] }>(
-        `/api/v1/cues?rev=${encodeURIComponent(rev)}&fromMs=${fromMs}&toMs=${toMs}`
+        `/api/v1/cues?${dayParam}rev=${encodeURIComponent(rev)}&fromMs=${fromMs}&toMs=${toMs}`
       );
-      if (seq !== cueReqSeqRef.current || activeRevisionRef.current !== rev) {
+      if (seq !== cueReqSeqRef.current || activeProgrammeKeyRef.current !== reqKey) {
         return;
       }
       cuesCoveredUntilMsRef.current = res.toMs;
@@ -219,6 +251,7 @@ export function LiveRadioApp() {
    * Load all paginated schedule pages (supports >50 events cleanly across 24h days).
    */
   const fetchAllSchedulePages = useCallback(async (serviceDate: string, rev: string) => {
+    const reqKey = `${serviceDate}|${rev}|${playGenRef.current}`;
     const allItems: LivePublicEvent[] = [];
     let cursor: number | null = 0;
     let guard = 0;
@@ -230,13 +263,13 @@ export function LiveRadioApp() {
       allItems.push(...page.items);
       cursor = page.nextCursor;
     }
-    if (activeRevisionRef.current === rev) {
+    if (activeProgrammeKeyRef.current === reqKey) {
       setScheduleEvents(allItems);
     }
   }, []);
 
   const refreshFromServer = useCallback(
-    async (samples = 3) => {
+    async (samples = 3): Promise<LiveNowResponse | null> => {
       try {
         const synced = await syncLiveClock(
           () => fetchJson<LiveNowResponse>('/api/v1/now'),
@@ -244,7 +277,20 @@ export function LiveRadioApp() {
         );
         const data = synced.nowData;
         clockOffsetMsRef.current = synced.clockOffsetMs;
+
+        const svcDate = data.serviceDate ?? '';
+        const newKey = data.revision ? `${svcDate}|${data.revision}|${playGenRef.current}` : null;
+        if (activeProgrammeKeyRef.current !== newKey) {
+          playGenRef.current += 1;
+          cuesCoveredUntilMsRef.current = -1;
+          nextDayPrefetchedForRef.current = null;
+          nextDayMetaRef.current = null;
+        }
+        const compositeKey = data.revision ? `${svcDate}|${data.revision}|${playGenRef.current}` : null;
         activeRevisionRef.current = data.revision;
+        activeServiceDateRef.current = svcDate;
+        activeProgrammeKeyRef.current = compositeKey;
+
         setNowMeta(data);
         setErrorMessage(null);
 
@@ -265,11 +311,14 @@ export function LiveRadioApp() {
             setAudioTimeMs(targetMs);
           }
 
-          await fetchAllSchedulePages(data.serviceDate ?? '', data.revision);
-          await fetchCuesWindow(data.revision, targetMs);
+          await fetchAllSchedulePages(svcDate, data.revision);
+          await fetchCuesWindow(svcDate, data.revision, targetMs);
         }
+        return data;
       } catch {
         activeRevisionRef.current = null;
+        activeServiceDateRef.current = null;
+        activeProgrammeKeyRef.current = null;
         setNowMeta({
           serverNowMs: Date.now(),
           serviceDate: null,
@@ -285,6 +334,7 @@ export function LiveRadioApp() {
           windowCursor: 0,
         });
         setErrorMessage('未能连接到电台服务，请检查本地 NAS 服务是否已启动。');
+        return null;
       }
     },
     [fetchAllSchedulePages, fetchCuesWindow]
@@ -295,12 +345,15 @@ export function LiveRadioApp() {
   }, [refreshFromServer]);
 
   /**
-   * Stable 1Hz station clock & proactive cue renewal:
+   * Stable 1Hz station clock, absolute-deadline sleep timer, midnight pre-fetch & proactive cue renewal:
    * NEVER depends on `audioTimeMs` so high-frequency `timeupdate` events NEVER tear down the timer!
    */
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (checkSleepDeadline()) return;
+
       const rev = activeRevisionRef.current;
+      const svcDate = activeServiceDateRef.current ?? '';
       if (!rev || !dayStartMsRef.current || !durationMsRef.current) return;
 
       const targetSec = computeLiveTargetSec(
@@ -327,19 +380,41 @@ export function LiveRadioApp() {
         setAudioTimeMs(targetMs);
       }
 
+      // Midnight pre-fetch: within 45s of day end, prefetch /api/v1/next-day metadata (no spoiler script)
+      const progKey = activeProgrammeKeyRef.current;
+      if (
+        !isReplayRef.current &&
+        progKey &&
+        durationMsRef.current > 0 &&
+        durationMsRef.current - targetMs <= 45_000 &&
+        nextDayPrefetchedForRef.current !== progKey
+      ) {
+        nextDayPrefetchedForRef.current = progKey;
+        void fetchJson<LiveNowResponse>('/api/v1/next-day')
+          .then((nd) => {
+            if (activeProgrammeKeyRef.current === progKey) {
+              nextDayMetaRef.current = nd;
+            }
+          })
+          .catch(() => {
+            // next-day optional; will refresh /now at rollover
+          });
+      }
+
       // Renew cues strictly before server's anti-spoiler cutoff (`toMs`) so there is ZERO gap!
       const curMs = isPlayingRef.current ? audioTimeMsRef.current : targetMs;
       if (curMs >= cuesCoveredUntilMsRef.current - 3_000) {
-        void fetchCuesWindow(rev, curMs);
+        void fetchCuesWindow(svcDate, rev, curMs);
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [fetchCuesWindow]);
+  }, [fetchCuesWindow, checkSleepDeadline]);
 
-  // Visibility / pageshow resync (ONLY in live sync mode)
+  // Visibility / pageshow wake: check absolute sleep deadline first, then resync live clock
   useEffect(() => {
     const onWake = () => {
       if (document.hidden) return;
+      if (checkSleepDeadline()) return;
       if (!isReplayRef.current && nowMeta?.mode !== 'offline') {
         void refreshFromServer(1).then(() => {
           const audio = audioRef.current;
@@ -363,26 +438,7 @@ export function LiveRadioApp() {
       document.removeEventListener('visibilitychange', onWake);
       window.removeEventListener('pageshow', onWake);
     };
-  }, [nowMeta?.mode, refreshFromServer]);
-
-  // Sleep timer silences ALL 3 buses upon expiration
-  useEffect(() => {
-    if (sleepMinutes === 0 || sleepRemainingSec === null) return;
-    const id = window.setInterval(() => {
-      setSleepRemainingSec((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) {
-          audioRef.current?.pause();
-          setIsPlaying(false);
-          setIsMasterMuted(true);
-          setSleepMinutes(0);
-          return null;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [sleepMinutes, sleepRemainingSec]);
+  }, [nowMeta?.mode, refreshFromServer, checkSleepDeadline]);
 
   // Drive captions & UI strictly from actual audio.currentTime
   useEffect(() => {
@@ -400,17 +456,35 @@ export function LiveRadioApp() {
     const onPause = () => setIsPlaying(false);
     const onEnded = () => {
       if (!isReplayRef.current) {
-        // Refresh from server cleanly for midnight rollover or loop boundary
-        void refreshFromServer(1).then(() => {
-          if (dayStartMsRef.current && audioRef.current) {
+        const mySleepGen = sleepGenRef.current;
+        // Midnight rollover: fetch new /now, wait for loadedmetadata on new source, then seek & play
+        void refreshFromServer(1).then((nextData) => {
+          if (mySleepGen !== sleepGenRef.current) return;
+          const el = audioRef.current;
+          if (!el || !nextData || nextData.mode === 'offline' || !dayStartMsRef.current) return;
+          const seekAndPlay = () => {
+            if (mySleepGen !== sleepGenRef.current) return;
             const targetSec = computeLiveTargetSec(
               dayStartMsRef.current,
               durationMsRef.current,
               clockOffsetMsRef.current,
               performance.now()
             );
-            audioRef.current.currentTime = targetSec;
-            audioRef.current.play().catch(() => setIsPlaying(false));
+            try {
+              el.currentTime = targetSec;
+            } catch {
+              // ignore
+            }
+            el.play().catch(() => setIsPlaying(false));
+          };
+          if (el.readyState >= 1) {
+            seekAndPlay();
+          } else {
+            const onReady = () => {
+              el.removeEventListener('loadedmetadata', onReady);
+              seekAndPlay();
+            };
+            el.addEventListener('loadedmetadata', onReady);
           }
         });
       } else {
@@ -439,6 +513,9 @@ export function LiveRadioApp() {
     const audio = audioRef.current;
     if (!audio || !nowMeta || nowMeta.mode === 'offline' || !nowMeta.mediaUrl) return;
 
+    setHasUserAudioGesture(true);
+    setVideoResumeTrigger((n) => n + 1);
+
     if (!audio.paused) {
       audio.pause();
       const pausedMs = Math.round(audio.currentTime * 1000);
@@ -450,6 +527,7 @@ export function LiveRadioApp() {
     }
 
     if (isMasterMuted) setIsMasterMuted(false);
+    const mySleepGen = sleepGenRef.current;
 
     const seekTargetSec = isReplayRef.current
       ? audioTimeMsRef.current / 1000
@@ -461,6 +539,7 @@ export function LiveRadioApp() {
         );
 
     const startPlayback = () => {
+      if (mySleepGen !== sleepGenRef.current) return;
       try {
         if (Math.abs(audio.currentTime - seekTargetSec) > 0.25) {
           audio.currentTime = seekTargetSec;
@@ -471,6 +550,10 @@ export function LiveRadioApp() {
       audio
         .play()
         .then(() => {
+          if (mySleepGen !== sleepGenRef.current) {
+            audio.pause();
+            return;
+          }
           setIsPlaying(true);
           setErrorMessage(null);
         })
@@ -485,6 +568,7 @@ export function LiveRadioApp() {
     } else {
       const onLoaded = () => {
         audio.removeEventListener('loadedmetadata', onLoaded);
+        if (mySleepGen !== sleepGenRef.current) return;
         try {
           audio.currentTime = seekTargetSec;
         } catch {
@@ -498,26 +582,35 @@ export function LiveRadioApp() {
 
   const handleReturnToLive = useCallback(() => {
     const audio = audioRef.current;
-    if (!audio || !dayStartMsRef.current) return;
+    if (!audio) return;
+    setHasUserAudioGesture(true);
+    setVideoResumeTrigger((n) => n + 1);
     setIsReplay(false);
-    const targetSec = computeLiveTargetSec(
-      dayStartMsRef.current,
-      durationMsRef.current,
-      clockOffsetMsRef.current,
-      performance.now()
-    );
-    const targetMs = Math.round(targetSec * 1000);
-    try {
-      audio.currentTime = targetSec;
-    } catch {
-      // ignore
-    }
-    audioTimeMsRef.current = targetMs;
-    setAudioTimeMs(targetMs);
-    audio.play().catch(() => {
-      setErrorMessage('请点击「打开收音机」继续同步收听。');
+    const mySleepGen = sleepGenRef.current;
+
+    // Always refresh /api/v1/now first so returning from yesterday's replay lands on today's live day
+    void refreshFromServer(1).then((latest) => {
+      if (mySleepGen !== sleepGenRef.current) return;
+      if (!latest || latest.mode === 'offline' || !dayStartMsRef.current) return;
+      const targetSec = computeLiveTargetSec(
+        dayStartMsRef.current,
+        durationMsRef.current,
+        clockOffsetMsRef.current,
+        performance.now()
+      );
+      const targetMs = Math.round(targetSec * 1000);
+      try {
+        audio.currentTime = targetSec;
+      } catch {
+        // ignore
+      }
+      audioTimeMsRef.current = targetMs;
+      setAudioTimeMs(targetMs);
+      audio.play().catch(() => {
+        setErrorMessage('请点击「打开收音机」继续同步收听。');
+      });
     });
-  }, []);
+  }, [refreshFromServer]);
 
   /**
    * Anti-spoiler replay seek: NEVER allows seeking past the current live station position!
@@ -537,7 +630,7 @@ export function LiveRadioApp() {
         }
       }
       if (activeRevisionRef.current) {
-        void fetchCuesWindow(activeRevisionRef.current, clamped);
+        void fetchCuesWindow(activeServiceDateRef.current ?? '', activeRevisionRef.current, clamped);
       }
     },
     [fetchCuesWindow]
@@ -548,6 +641,8 @@ export function LiveRadioApp() {
       if (ev.startMs > liveClockMsRef.current) {
         return; // Strictly block jumping to unbroadcast future events
       }
+      setHasUserAudioGesture(true);
+      setVideoResumeTrigger((n) => n + 1);
       handleSeekReplay(ev.startMs);
       const audio = audioRef.current;
       if (audio && audio.paused) {
@@ -561,7 +656,13 @@ export function LiveRadioApp() {
     const order: SleepTimerMinutes[] = [0, 15, 30, 60];
     const next = order[(order.indexOf(sleepMinutes) + 1) % order.length];
     setSleepMinutes(next);
-    setSleepRemainingSec(next > 0 ? next * 60 : null);
+    if (next > 0) {
+      sleepDeadlineMsRef.current = Date.now() + next * 60_000;
+      setSleepRemainingSec(next * 60);
+    } else {
+      sleepDeadlineMsRef.current = null;
+      setSleepRemainingSec(null);
+    }
   }, [sleepMinutes]);
 
   useEffect(() => {
@@ -707,6 +808,17 @@ export function LiveRadioApp() {
       ? scheduleEvents[currentIdx + 1]
       : nowMeta?.next ?? null;
 
+  // Refresh schedule when crossing event boundary so newly-past cards receive spokenLines
+  useEffect(() => {
+    const evId = currentPublicEvent?.id ?? null;
+    if (!evId || evId === lastEventIdRef.current) return;
+    const prevId = lastEventIdRef.current;
+    lastEventIdRef.current = evId;
+    if (prevId && activeRevisionRef.current && activeServiceDateRef.current) {
+      void fetchAllSchedulePages(activeServiceDateRef.current, activeRevisionRef.current);
+    }
+  }, [currentPublicEvent?.id, fetchAllSchedulePages]);
+
   const behindMs = Math.max(0, liveClockMs - audioTimeMs);
 
   // True Asia/Shanghai station clock from server dayStartMs + audioTimeMs (never hardcoded 23:12:45!)
@@ -716,13 +828,17 @@ export function LiveRadioApp() {
       : Date.now();
   const stationClock = formatAsiaShanghaiClock(stationEpochMs);
 
-  // Bus-2 embedded stage audio gating: muted by default, ducks during speech, suppressed in protected windows
+  // Bus-2 embedded stage audio gating:
+  // - STRICTLY requires an explicit user gesture in THIS page session (`hasUserAudioGesture`)
+  //   so saved preferences NEVER unmute video on reload before a click (07b #3).
+  // - Quiet windows come strictly from programme metadata (`nowMeta.quietWindowsMs`), never hardcoded 90s sample bounds.
   const stageVariant = viewport.isPortrait ? STAGE_MEDIA_CONFIG.mobile : STAGE_MEDIA_CONFIG.desktop;
-  const inProtectedQuietWindow =
-    (audioTimeMs >= 25_000 && audioTimeMs < 31_000) ||
-    (audioTimeMs >= 64_000 && audioTimeMs < 69_000) ||
-    (audioTimeMs >= 75_000 && audioTimeMs < 81_000);
+  const quietWindows = nowMeta?.quietWindowsMs ?? [];
+  const inProtectedQuietWindow = quietWindows.some(
+    (w) => audioTimeMs >= w.startMs && audioTimeMs < w.endMs
+  );
   const stageAudioAllowed =
+    hasUserAudioGesture &&
     !isMasterMuted &&
     !roomAudio.radioOnly &&
     roomAudio.foleyEnabled &&
@@ -733,8 +849,12 @@ export function LiveRadioApp() {
     ? roomAudio.roomVolume * (snapshot.isCaptionVoiceWindow ? 0.35 : 1.0)
     : 0;
 
-  const isBgInert = viewport.isMobile && mobileSheetState === 'full';
-  const isCompactAnyOpen = viewport.isMobile ? mobileSheetState !== 'closed' : compactOpen;
+  const effectiveMobileState: MobileSheetState =
+    viewport.isMobile && mobileSheetState === 'half' && viewport.isShortScreen
+      ? 'full'
+      : mobileSheetState;
+  const isBgInert = viewport.isMobile && effectiveMobileState === 'full' && viewMode !== 'pure';
+  const isCompactAnyOpen = viewport.isMobile ? effectiveMobileState !== 'closed' : compactOpen;
 
   return (
     <div
@@ -756,6 +876,7 @@ export function LiveRadioApp() {
           onExitPureView={handleExitPureView}
           stageAudioEnabled={stageAudioAllowed}
           stageAudioVolume={effectiveStageVol}
+          resumeTrigger={videoResumeTrigger}
         />
 
         {viewMode !== 'pure' && (
@@ -807,7 +928,11 @@ export function LiveRadioApp() {
                   if (v > 0 && isMasterMuted) setIsMasterMuted(false);
                 }}
                 onToggleMasterMute={() => setIsMasterMuted((m) => !m)}
-                onUpdateRoomAudio={(patch) => setRoomAudio((prev) => ({ ...prev, ...patch }))}
+                onUpdateRoomAudio={(patch) => {
+                  setHasUserAudioGesture(true);
+                  setVideoResumeTrigger((n) => n + 1);
+                  setRoomAudio((prev) => ({ ...prev, ...patch }));
+                }}
                 onCycleSleepTimer={handleCycleSleepTimer}
                 onRetryConnection={() => void refreshFromServer(3)}
                 onOpenSchedule={handleToggleTopScheduleButton}

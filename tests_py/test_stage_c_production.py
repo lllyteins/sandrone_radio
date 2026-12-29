@@ -60,25 +60,44 @@ def test_stage_c_streaming_render_publish_rollback_evergreen_and_midnight_rollov
 
     generate_day_plan(cfg.db_path, "CH0713", "2026-12-29", "default", revision="r001", speech_budget_sec=60)
     generate_scripts_for_day_plan(cfg.db_path, "2026-12-29", "r001")
-    r1 = render_plan_streaming_m4a(cfg, "2026-12-29", "r001", max_events_limit=4)
-    assert r1.media_path.is_file()
-    assert r1.duration_ms > 5_000
 
-    generate_day_plan(cfg.db_path, "CH0713", "2026-12-29", "default", revision="r002", speech_budget_sec=60)
-    generate_scripts_for_day_plan(cfg.db_path, "2026-12-29", "r002")
-    r2 = render_plan_streaming_m4a(cfg, "2026-12-29", "r002", max_events_limit=4)
-    assert r2.media_path.is_file()
+    # Iter 07 gate: truncated max_events_limit MUST be blocked in production tier
+    from server.production_mixer import PreflightBlockedError
+    with pytest.raises(PreflightBlockedError):
+        render_plan_streaming_m4a(cfg, "2026-12-29", "r001", max_events_limit=4)
 
-    # Publish r001 -> publish r002 -> rollback restores r001 atomically!
-    publish_revision(cfg, "2026-12-29", "r001")
-    publish_revision(cfg, "2026-12-29", "r002")
+    # Audition tier cleanly renders truncated preview into work/audition/ (never broadcast/)
+    aud = render_plan_streaming_m4a(cfg, "2026-12-29", "r001", max_events_limit=4, broadcast_tier="audition")
+    assert aud.media_path.is_file()
+    assert aud.duration_ms > 5_000
+    assert "audition" in str(aud.media_path)
+
+    # Build verified 48kHz broadcast artifacts for rollover/rollback testing using build_demo_90s_broadcast
+    # Note: build_demo_90s_broadcast writes r001 directly into published_days; publishing r002 archives r001 in published_history!
+    from server.mixer import build_demo_90s_broadcast
+    build_demo_90s_broadcast(cfg, service_date="2026-12-29", revision="r001")
+    # Build r002 into broadcast_dir without clobbering published_days before publish_revision archives r001
+    import shutil
+    r1_dir = cfg.broadcast_dir / "2026-12-29" / "r001"
+    r2_dir = cfg.broadcast_dir / "2026-12-29" / "r002"
+    shutil.copytree(r1_dir, r2_dir)
+    # Update revision inside copied manifest.json & checksums.json cleanly
+    import hashlib, json
+    mf = json.loads((r2_dir / "manifest.json").read_text(encoding="utf-8"))
+    mf["revision"] = "r002"
+    (r2_dir / "manifest.json").write_text(json.dumps(mf, ensure_ascii=False, indent=2), encoding="utf-8")
+    cs = {}
+    for fn in ("day.m4a", "manifest.json", "cues.json"):
+        cs[fn] = hashlib.sha256((r2_dir / fn).read_bytes()).hexdigest()
+    (r2_dir / "checksums.json").write_text(json.dumps(cs, indent=2), encoding="utf-8")
+    publish_revision(cfg, "2026-12-29", "r002", strict_production_qc=False)
+
     rb = rollback_service_date(cfg, "2026-12-29")
     assert rb["rolledBackToRevision"] == "r001"
 
     # Build Day 2 (2026-12-30) and undated Evergreen emergency programme
-    generate_day_plan(cfg.db_path, "CH0713", "2026-12-30", "default", revision="r001", speech_budget_sec=60)
-    render_plan_streaming_m4a(cfg, "2026-12-30", "r001", max_events_limit=4)
-    publish_revision(cfg, "2026-12-30", "r001")
+    build_demo_90s_broadcast(cfg, service_date="2026-12-30", revision="r001")
+    publish_revision(cfg, "2026-12-30", "r001", strict_production_qc=False)
     build_and_publish_evergreen(cfg)
 
     # 3. Verify UTC+8 midnight rollover: 23:59:55 on 12-29 -> 00:00:05 on 12-30 -> 00:00:05 on 12-31 (evergreen!)
@@ -111,8 +130,9 @@ def test_stage_c_streaming_render_publish_rollback_evergreen_and_midnight_rollov
     assert now_d3["mode"] == "evergreen"
     assert now_d3["serviceDate"] == "evergreen"
 
-    # 4. Retention cleanup removes unreferenced r002 while strictly protecting published r001 & evergreen
-    removed = cleanup_old_revisions(cfg)
-    assert "2026-12-29/r002" in removed
+    # 4. Retention cleanup (dry_run=True by default) protects rollback history, live, & evergreen!
+    preview_removed = cleanup_old_revisions(cfg, dry_run=True)
+    assert "2026-12-29/r002" not in preview_removed  # r002 is in published_history!
     assert (cfg.broadcast_dir / "2026-12-29" / "r001" / "day.m4a").is_file()
+    assert (cfg.broadcast_dir / "2026-12-29" / "r002" / "day.m4a").is_file()
     assert (cfg.broadcast_dir / "evergreen" / "r001-evergreen" / "day.m4a").is_file()

@@ -9,6 +9,7 @@ from .config import load_config
 from .db import connect_db, init_db
 from .deepseek_editor import generate_scripts_for_day_plan, rewrite_single_line
 from .mixer import build_demo_90s_broadcast
+from .overlap_mixer import build_audition_tape
 from .pools import add_all_playable_tracks_to_pool, import_pool_metadata
 from .production_mixer import (
     build_and_publish_evergreen,
@@ -79,7 +80,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rb.add_argument("--date", required=True)
 
     sub.add_parser("build-evergreen", help="Build and publish undated emergency evergreen broadcast")
-    sub.add_parser("cleanup", help="Remove unreferenced old broadcast revisions (keeps active & evergreen)")
+    p_aud = sub.add_parser("build-audition-10m", help="Build reproducible 10-minute 48k overlap audition tape in work/audition/")
+    p_aud.add_argument("--label", default="audition-10m")
+    p_aud.add_argument("--duration-sec", type=int, default=600)
+    p_cln = sub.add_parser("cleanup", help="Preview (dry-run) or remove unreferenced old broadcast revisions")
+    p_cln.add_argument("--confirm", action="store_true", help="Actually delete unreferenced revisions (omit for dry-run)")
     sub.add_parser("worker-once", help="Run a single idempotent daily worker pass")
 
     sub.add_parser("jobs", help="List recent pipeline jobs")
@@ -91,13 +96,30 @@ def main(argv: list[str] | None = None) -> int:
     init_db(cfg.db_path)
 
     if args.command == "init-demo":
-        assets = ensure_demo_source_assets(None, cfg.work_dir)
-        scan_res = scan_music_library(assets["fixtures_dir"], cfg.db_path)
-        add_all_playable_tracks_to_pool(cfg.db_path, "default")
-        mix_res = build_demo_90s_broadcast(cfg)
+        from dataclasses import replace
+
+        demo_state = cfg.state_dir / "demo_sandbox"
+        demo_work = cfg.work_dir / "demo_sandbox"
+        demo_broadcast = cfg.broadcast_dir / "demo_sandbox"
+        demo_cfg = replace(
+            cfg,
+            state_dir=demo_state,
+            work_dir=demo_work,
+            broadcast_dir=demo_broadcast,
+        )
+        demo_cfg.ensure_dirs()
+        init_db(demo_cfg.db_path)
+
+        assets = ensure_demo_source_assets(None, demo_cfg.work_dir)
+        scan_res = scan_music_library(assets["fixtures_dir"], demo_cfg.db_path)
+        add_all_playable_tracks_to_pool(demo_cfg.db_path, "demo_default")
+        mix_res = build_demo_90s_broadcast(demo_cfg)
         print(
             json.dumps(
                 {
+                    "isolatedSandbox": True,
+                    "demoDbPath": str(demo_cfg.db_path),
+                    "demoBroadcastDir": str(demo_cfg.broadcast_dir),
                     "scan": scan_res.__dict__,
                     "broadcast": {
                         "serviceDate": mix_res.service_date,
@@ -236,8 +258,29 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(build_and_publish_evergreen(cfg), ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "build-audition-10m":
+        res = build_audition_tape(cfg, label=args.label, target_duration_sec=args.duration_sec)
+        print(
+            json.dumps(
+                {
+                    "outputDir": str(res.output_dir),
+                    "mixM4a": str(res.mix_m4a),
+                    "durationMs": res.duration_ms,
+                    "sampleRate": res.sample_rate,
+                    "channels": res.channels,
+                    "loudnessLufs": res.loudness_lufs,
+                    "truePeakDbtp": res.true_peak_dbtp,
+                    "overlapChecks": res.overlap_checks,
+                    "renderSeconds": res.render_seconds,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
     if args.command == "cleanup":
-        print(json.dumps({"removed": cleanup_old_revisions(cfg)}, ensure_ascii=False, indent=2))
+        print(json.dumps(cleanup_old_revisions(cfg, dry_run=not args.confirm), ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "worker-once":

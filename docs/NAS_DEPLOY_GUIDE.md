@@ -32,15 +32,16 @@
    # 核对预览无误后加 --apply
    docker compose exec radio-worker python -m server.cli import-pool --pool default --file /exchange/pool_meta.csv --apply
    ```
-4. **先跑短版测试与常备应急**：
+4. **先跑 10 分钟离线交叠样带验证（与生产库严格隔离）**：
    ```bash
-   docker compose exec radio-worker python -m server.cli build-evergreen
-   docker compose exec radio-worker python -m server.cli init-demo
+   # 生成在 /work/audition/ 下的 10 分钟 48k 交叠样带，绝不修改生产曲库与发布指针
+   docker compose exec radio-worker python -m server.cli build-audition-10m
    ```
+   > 如需单独体验无曲库 90 秒演示，`init-demo` 已完全隔离至 `/state/demo_sandbox` 与 `/broadcast/demo_sandbox`，不会影响生产 SQLite 数据库、真实曲目或 `published_days`。
 5. **两台设备局域网试听验证**：在手机与电脑同时打开反代 HTTPS（或 VPN 局域网地址）`/`，点击「打开收音机」核对同步进度与 Range 拖动；访问 `/demo` 可随时打开第一阶段静态预演。
 6. **按需启用真实 DeepSeek 编剧与 Colab 语音交接**：
-   - 默认 `DEEPSEEK_PROVIDER=fixture`（零外网调用、零费用）。
-   - 仅当主人在 NAS 本地设置 `DEEPSEEK_PROVIDER=deepseek` 并把密钥写入 worker 独占的 `/run/secrets/deepseek_api_key` 后才会调用真实 API。
+   - 默认 `DEEPSEEK_PROVIDER=fixture`（零外网调用、零费用），**默认 `docker-compose.yml` 并未挂载任何密钥文件**。
+   - 如需在 NAS 本地启用真实 API，请创建本地只读密钥文件（绝不提交到 Git），在 `docker-compose.yml` 的 `radio-worker.volumes` 中取消注释 `- ./secrets/deepseek_api_key:/run/secrets/deepseek_api_key:ro`，并设置 `DEEPSEEK_PROVIDER=deepseek`。
    - 每日批量导出待录包：`docker compose exec radio-worker python -m server.cli export-tts --date 2026-12-30 --rev r001`
    - 从 Colab 取回 ZIP 后校验导入：`docker compose exec radio-worker python -m server.cli import-tts --job-id <JOB_ID> --zip /exchange/incoming/<file>.zip --require-publishable`
 

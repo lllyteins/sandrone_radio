@@ -314,7 +314,7 @@ def build_demo_90s_broadcast(
         "-i",
         str(pcm_wav),
         "-af",
-        "loudnorm=I=-16:TP=-1.2:LRA=11",
+        "loudnorm=I=-16:TP=-1.2:LRA=11,aresample=48000",
         "-ar",
         "48000",
         "-ac",
