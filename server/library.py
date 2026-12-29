@@ -259,8 +259,9 @@ def probe_audio_metadata(file_path: Path) -> dict[str, Any]:
                 if v is not None and str(v).strip():
                     raw_tags[str(k).lower()] = str(v).strip()
 
-    # Decode to 48kHz stereo s16le null pipe to verify full decodability & exact 48k sample count
-    dec = subprocess.run(
+    # Stream-decode to 48kHz stereo s16le in 64KB chunks to verify full decodability & exact 48k sample count
+    # without buffering the entire track PCM in memory (HDD & low-RAM friendly).
+    proc = subprocess.Popen(
         [
             "ffmpeg",
             "-v",
@@ -277,14 +278,31 @@ def probe_audio_metadata(file_path: Path) -> dict[str, Any]:
             "s16le",
             "-",
         ],
-        capture_output=True,
-        check=False,
-        timeout=60,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    if dec.returncode != 0 or len(dec.stdout) < 4:
-        raise RuntimeError(f"decode_failed: {dec.stderr.decode('utf-8', errors='ignore')[:200]}")
+    total_bytes = 0
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+        stderr_bytes = proc.stderr.read()
+        rc = proc.wait(timeout=60)
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
 
-    decoded_samples_48k = len(dec.stdout) // 4  # 2 channels * 2 bytes
+    if rc != 0 or total_bytes < 4:
+        raise RuntimeError(f"decode_failed: {stderr_bytes.decode('utf-8', errors='ignore')[:200]}")
+
+    decoded_samples_48k = total_bytes // 4  # 2 channels * 2 bytes
 
     # Filename fallback ONLY when title/artist missing from embedded tags
     stem = file_path.stem
@@ -420,6 +438,259 @@ class LibraryScanResult:
     details: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _migrate_legacy_track_row(
+    conn: Any,
+    rec_id: str,
+    file_sha: str,
+    work_key: str,
+    rel_path: str,
+    size_bytes: int,
+    mtime_ns: int,
+    meta: dict[str, Any],
+    playable: int,
+    disabled_reason: str | None,
+    now_iso: str,
+) -> None:
+    """
+    Safely upsert `tracks` for `rec_id` WITHOUT triggering `INSERT OR REPLACE` cascade deletes
+    on `pool_members`.
+    - If a legacy `trk-*` row exists with the SAME `content_hash`, explicitly migrate all
+      `pool_members`, `plan_events`, and `play_history` references to `rec_id` (idempotently),
+      preserving favorite/banned/weight/dayparts/etc.
+    - If another track occupies `rel_path` with a DIFFERENT `content_hash`, retire its path
+      instead of inheriting its pool settings or approval.
+    """
+    # 1. Retire any DIFFERENT-content track currently occupying `rel_path`
+    occupant = conn.execute(
+        "SELECT id, content_hash FROM tracks WHERE rel_path = ? AND id != ?",
+        (rel_path, rec_id),
+    ).fetchone()
+    if occupant and occupant["content_hash"] != file_sha:
+        conn.execute(
+            """
+            UPDATE tracks
+            SET rel_path = ?, playable = 0, disabled_reason = 'replaced_at_path', updated_at = ?
+            WHERE id = ?
+            """,
+            (f"{rel_path}#superseded-{occupant['id'][-8:]}", now_iso, occupant["id"]),
+        )
+
+    # 2. Find legacy same-content tracks (e.g. old `trk-*` rows) to migrate
+    legacy_rows = conn.execute(
+        "SELECT id, rel_path FROM tracks WHERE content_hash = ? AND id != ?",
+        (file_sha, rec_id),
+    ).fetchall()
+    for leg in legacy_rows:
+        if leg["rel_path"] == rel_path:
+            conn.execute(
+                "UPDATE tracks SET rel_path = ?, updated_at = ? WHERE id = ?",
+                (f"{rel_path}#migrating-{leg['id'][-8:]}", now_iso, leg["id"]),
+            )
+
+    # 3. Upsert canonical `rec_id` row in `tracks` (NEVER `INSERT OR REPLACE`)
+    existing_rec_track = conn.execute("SELECT id FROM tracks WHERE id = ?", (rec_id,)).fetchone()
+    if existing_rec_track:
+        conn.execute(
+            """
+            UPDATE tracks
+            SET recording_key = ?, work_key = ?, rel_path = ?, content_hash = ?, bytes = ?,
+                mtime_ns = ?, duration_samples_48k = ?, title = ?, artist = ?, tags_json = ?,
+                loudness_lufs = ?, true_peak_dbtp = ?, playable = ?, disabled_reason = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                f"rec-{file_sha[:16]}",
+                work_key,
+                rel_path,
+                file_sha,
+                size_bytes,
+                mtime_ns,
+                meta["duration_samples_48k"],
+                meta["title"],
+                meta["artist"],
+                json.dumps(meta["source_tags"], ensure_ascii=False),
+                meta["loudness_lufs"],
+                meta["true_peak_dbtp"],
+                playable,
+                disabled_reason,
+                now_iso,
+                rec_id,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO tracks (
+                id, recording_key, work_key, rel_path, content_hash, bytes, mtime_ns,
+                duration_samples_48k, title, artist, tags_json, loudness_lufs, true_peak_dbtp,
+                intro_safe_ms, first_vocal_ms, playable, disabled_reason, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+            """,
+            (
+                rec_id,
+                f"rec-{file_sha[:16]}",
+                work_key,
+                rel_path,
+                file_sha,
+                size_bytes,
+                mtime_ns,
+                meta["duration_samples_48k"],
+                meta["title"],
+                meta["artist"],
+                json.dumps(meta["source_tags"], ensure_ascii=False),
+                meta["loudness_lufs"],
+                meta["true_peak_dbtp"],
+                playable,
+                disabled_reason,
+                now_iso,
+            ),
+        )
+
+    # 4. Migrate pool_members, plan_events, and play_history from each legacy same-content row
+    for leg in legacy_rows:
+        old_id = leg["id"]
+        old_memberships = conn.execute(
+            "SELECT * FROM pool_members WHERE track_id = ?",
+            (old_id,),
+        ).fetchall()
+        for pm in old_memberships:
+            already = conn.execute(
+                "SELECT 1 FROM pool_members WHERE pool_id = ? AND track_id = ?",
+                (pm["pool_id"], rec_id),
+            ).fetchone()
+            if not already:
+                conn.execute(
+                    """
+                    INSERT INTO pool_members (
+                        pool_id, track_id, weight, banned, favorite, allowed_dayparts_json,
+                        holiday_tags_json, mood, is_vocal, energy, bpm, source_work, intro_safe_ms, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pm["pool_id"],
+                        rec_id,
+                        pm["weight"],
+                        pm["banned"],
+                        pm["favorite"],
+                        pm["allowed_dayparts_json"],
+                        pm["holiday_tags_json"],
+                        pm["mood"],
+                        pm["is_vocal"],
+                        pm["energy"],
+                        pm["bpm"],
+                        pm["source_work"],
+                        pm["intro_safe_ms"],
+                        now_iso,
+                    ),
+                )
+        conn.execute(
+            """
+            UPDATE plan_events
+            SET track_id = ?, recording_version_id = COALESCE(recording_version_id, ?)
+            WHERE track_id = ?
+            """,
+            (rec_id, rec_id, old_id),
+        )
+        conn.execute(
+            "UPDATE play_history SET track_id = ? WHERE track_id = ?",
+            (rec_id, old_id),
+        )
+        conn.execute("DELETE FROM tracks WHERE id = ?", (old_id,))
+
+
+def _reconcile_recording_availability(conn: Any, now_iso: str) -> None:
+    """
+    Aggregate source_files per recording_version so summary, capacity, scheduler, and preflight
+    always agree on the exact playable set:
+    - >=1 available source_file: local_availability='available', switch tracks.rel_path to an
+      available copy if needed, preserve existing owner_approval (eligible iff approved).
+    - 0 available source_files: mark recording missing/corrupt (unless already replaced),
+      playout_eligibility='blocked', and tracks.playable=0.
+    """
+    recs = conn.execute("SELECT * FROM recording_versions").fetchall()
+    for rec in recs:
+        rec_id = rec["id"]
+        sfs = conn.execute(
+            """
+            SELECT rel_path, availability FROM source_files
+            WHERE recording_version_id = ?
+            ORDER BY CASE availability WHEN 'available' THEN 0 WHEN 'missing' THEN 1 ELSE 2 END, rel_path ASC
+            """,
+            (rec_id,),
+        ).fetchall()
+        avail_sfs = [s for s in sfs if s["availability"] == "available"]
+        reasons = [
+            c
+            for c in json.loads(rec["reason_codes_json"] or "[]")
+            if c not in ("missing_all_sources", "corrupt_all_sources")
+        ]
+
+        if avail_sfs:
+            primary_rel = avail_sfs[0]["rel_path"]
+            is_approved = rec["owner_approval"] == "approved"
+            new_elig = "eligible" if is_approved else "blocked"
+            conn.execute(
+                """
+                UPDATE recording_versions
+                SET local_availability = 'available', playout_eligibility = ?,
+                    reason_codes_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_elig, json.dumps(reasons, ensure_ascii=False), now_iso, rec_id),
+            )
+            tr = conn.execute("SELECT id, rel_path FROM tracks WHERE id = ?", (rec_id,)).fetchone()
+            if tr:
+                if tr["rel_path"] != primary_rel:
+                    conflict = conn.execute(
+                        "SELECT id FROM tracks WHERE rel_path = ? AND id != ?",
+                        (primary_rel, rec_id),
+                    ).fetchone()
+                    if conflict:
+                        conn.execute(
+                            "UPDATE tracks SET rel_path = ?, playable = 0, updated_at = ? WHERE id = ?",
+                            (f"{primary_rel}#superseded-{conflict['id'][-8:]}", now_iso, conflict["id"]),
+                        )
+                conn.execute(
+                    """
+                    UPDATE tracks
+                    SET rel_path = ?, playable = ?, disabled_reason = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        primary_rel,
+                        1 if new_elig == "eligible" else 0,
+                        None if new_elig == "eligible" else ",".join(reasons) or "blocked",
+                        now_iso,
+                        rec_id,
+                    ),
+                )
+        else:
+            if rec["local_availability"] == "replaced":
+                conn.execute(
+                    "UPDATE tracks SET playable = 0, disabled_reason = 'replaced_at_path', updated_at = ? WHERE id = ?",
+                    (now_iso, rec_id),
+                )
+                continue
+            has_corrupt = any(s["availability"] == "corrupt" for s in sfs)
+            new_avail = "corrupt" if (has_corrupt and not any(s["availability"] == "missing" for s in sfs)) else "missing"
+            reason_code = "corrupt_all_sources" if new_avail == "corrupt" else "missing_all_sources"
+            if reason_code not in reasons:
+                reasons.append(reason_code)
+            conn.execute(
+                """
+                UPDATE recording_versions
+                SET local_availability = ?, playout_eligibility = 'blocked',
+                    reason_codes_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_avail, json.dumps(reasons, ensure_ascii=False), now_iso, rec_id),
+            )
+            conn.execute(
+                "UPDATE tracks SET playable = 0, disabled_reason = ?, updated_at = ? WHERE id = ?",
+                (reason_code, now_iso, rec_id),
+            )
+
+
 def scan_library_snapshot(
     music_dir: Path,
     db_path: Path,
@@ -430,8 +701,9 @@ def scan_library_snapshot(
     Read-only snapshot-protected library scan.
     - Stages into scan_runs first; commits library_snapshots ONLY on clean completion.
     - Unmounted or unexpectedly empty root aborts without wiping previous active snapshot.
-    - Classifies new / exact duplicate / moved / replaced / corrupt / version-conflict / skipped-unstable.
-    - Keeps legacy `tracks` table synced for scheduler & mixer compatibility.
+    - Performs file hashing, LRC parsing, and FFmpeg/ffprobe analysis OUTSIDE SQLite write transactions.
+    - Explicitly migrates legacy `trk-*` rows into `rv-*` without losing `pool_members` attributes.
+    - Reconciles per-recording availability across all source_files (partial missing, copies, recovery).
     """
     init_db(db_path)
     now_iso = _now_iso()
@@ -493,6 +765,103 @@ def scan_library_snapshot(
             error_reason=reason,
         )
 
+    # Phase 1: Short read-only DB snapshot of current state
+    with db_session(db_path) as conn:
+        existing_sf_by_rel = {
+            r["rel_path"]: dict(r)
+            for r in conn.execute("SELECT * FROM source_files WHERE root_id = ?", (root_id,)).fetchall()
+        }
+        existing_rv_by_sha = {
+            r["content_sha"]: dict(r)
+            for r in conn.execute("SELECT * FROM recording_versions").fetchall()
+        }
+
+    # Phase 2: Perform ALL file I/O, hashing, LRC parsing, and FFmpeg probing OUTSIDE any DB transaction
+    staged: list[dict[str, Any]] = []
+    present_rels: set[str] = set()
+    for audio_path in audio_candidates:
+        rel_path = audio_path.relative_to(music_dir).as_posix()
+        present_rels.add(rel_path)
+        st = audio_path.stat()
+        prev_sf = existing_sf_by_rel.get(rel_path)
+
+        lrc_path = audio_path.with_suffix(".lrc")
+        lrc_rel = lrc_path.relative_to(music_dir).as_posix() if lrc_path.is_file() else None
+        lrc_sha = _sha256_file(lrc_path) if lrc_path.is_file() else None
+
+        if (
+            prev_sf
+            and prev_sf["availability"] == "available"
+            and prev_sf["size_bytes"] == st.st_size
+            and prev_sf["mtime_ns"] == st.st_mtime_ns
+            and prev_sf.get("lrc_sha") == lrc_sha
+            and prev_sf.get("recording_version_id")
+        ):
+            staged.append({"kind": "unchanged", "rel_path": rel_path, "prev_sf": prev_sf})
+            continue
+
+        if (
+            prev_sf
+            and prev_sf["availability"] == "available"
+            and prev_sf["size_bytes"] == st.st_size
+            and prev_sf["mtime_ns"] == st.st_mtime_ns
+            and prev_sf.get("recording_version_id")
+            and prev_sf.get("lrc_sha") != lrc_sha
+        ):
+            lrc_info = (
+                parse_lrc_credits(lrc_path.read_text(encoding="utf-8", errors="replace"))
+                if lrc_path.is_file()
+                else None
+            )
+            staged.append(
+                {
+                    "kind": "lrc_only",
+                    "rel_path": rel_path,
+                    "prev_sf": prev_sf,
+                    "lrc_rel": lrc_rel,
+                    "lrc_sha": lrc_sha,
+                    "lrc_info": lrc_info,
+                }
+            )
+            continue
+
+        file_sha = _sha256_file(audio_path)
+        try:
+            meta = probe_audio_metadata(audio_path)
+        except Exception as exc:
+            staged.append(
+                {
+                    "kind": "corrupt",
+                    "rel_path": rel_path,
+                    "st": st,
+                    "prev_sf": prev_sf,
+                    "file_sha": file_sha,
+                    "lrc_rel": lrc_rel,
+                    "lrc_sha": lrc_sha,
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        lrc_info = (
+            parse_lrc_credits(lrc_path.read_text(encoding="utf-8", errors="replace"))
+            if lrc_path.is_file()
+            else None
+        )
+        staged.append(
+            {
+                "kind": "probed",
+                "rel_path": rel_path,
+                "st": st,
+                "prev_sf": prev_sf,
+                "file_sha": file_sha,
+                "meta": meta,
+                "lrc_rel": lrc_rel,
+                "lrc_sha": lrc_sha,
+                "lrc_info": lrc_info,
+            }
+        )
+
     res = LibraryScanResult(
         scan_run_id=scan_run_id,
         snapshot_id=None,
@@ -502,6 +871,7 @@ def scan_library_snapshot(
         skipped_unstable=skipped_unstable,
     )
 
+    # Phase 3: Short write transaction to commit snapshot, migrations, and availability reconciliation
     with db_session(db_path) as conn:
         existing_sf_by_rel = {
             r["rel_path"]: dict(r)
@@ -516,49 +886,30 @@ def scan_library_snapshot(
             existing_work_keys.setdefault(r["work_key"], []).append(r["id"])
 
         seen_rels: set[str] = set()
-        seen_shas_this_run: dict[str, str] = {}  # sha -> first rel_path seen in this scan
-        # Pre-seed with existing available source_files whose rel_path still exists on disk
-        present_rels = {p.relative_to(music_dir).as_posix() for p in audio_candidates}
+        seen_shas_this_run: dict[str, str] = {}
         disappeared_by_sha: dict[str, str] = {}
         for rel, sf in existing_sf_by_rel.items():
             if rel not in present_rels and sf.get("file_sha") and sf.get("availability") == "available":
                 disappeared_by_sha[sf["file_sha"]] = rel
 
-        for audio_path in audio_candidates:
-            rel_path = audio_path.relative_to(music_dir).as_posix()
+        for item in staged:
+            rel_path = item["rel_path"]
             seen_rels.add(rel_path)
-            st = audio_path.stat()
+            kind = item["kind"]
             prev_sf = existing_sf_by_rel.get(rel_path)
 
-            # Check sidecar LRC
-            lrc_path = audio_path.with_suffix(".lrc")
-            lrc_rel = lrc_path.relative_to(music_dir).as_posix() if lrc_path.is_file() else None
-            lrc_sha = _sha256_file(lrc_path) if lrc_path.is_file() else None
-
-            # Fast unchanged check (audio + LRC unchanged)
-            if (
-                prev_sf
-                and prev_sf["availability"] == "available"
-                and prev_sf["size_bytes"] == st.st_size
-                and prev_sf["mtime_ns"] == st.st_mtime_ns
-                and prev_sf.get("lrc_sha") == lrc_sha
-                and prev_sf.get("recording_version_id")
-            ):
+            if kind == "unchanged":
                 res.unchanged_files += 1
-                seen_shas_this_run.setdefault(prev_sf["file_sha"], rel_path)
+                if prev_sf:
+                    seen_shas_this_run.setdefault(prev_sf["file_sha"], rel_path)
                 continue
 
-            # If only LRC changed on an unchanged audio file, re-parse LRC facts without re-probing audio!
-            if (
-                prev_sf
-                and prev_sf["availability"] == "available"
-                and prev_sf["size_bytes"] == st.st_size
-                and prev_sf["mtime_ns"] == st.st_mtime_ns
-                and prev_sf.get("recording_version_id")
-                and prev_sf.get("lrc_sha") != lrc_sha
-            ):
+            if kind == "lrc_only":
+                assert prev_sf is not None
                 rec_id = prev_sf["recording_version_id"]
-                lrc_info = parse_lrc_credits(lrc_path.read_text(encoding="utf-8", errors="replace")) if lrc_path.is_file() else None
+                lrc_info = item["lrc_info"]
+                lrc_rel = item["lrc_rel"]
+                lrc_sha = item["lrc_sha"]
                 rec_row = conn.execute("SELECT * FROM recording_versions WHERE id = ?", (rec_id,)).fetchone()
                 meta_stub = json.loads(rec_row["source_tags_json"] or "{}") if rec_row else {}
                 _upsert_local_facts(conn, rec_id, meta_stub, lrc_info, prev_sf["file_sha"], lrc_sha, now_iso)
@@ -581,31 +932,33 @@ def scan_library_snapshot(
                 seen_shas_this_run.setdefault(prev_sf["file_sha"], rel_path)
                 continue
 
-            file_sha = _sha256_file(audio_path)
-
-            # Check corrupt / undecodable
-            try:
-                meta = probe_audio_metadata(audio_path)
-            except Exception as exc:
+            if kind == "corrupt":
+                st = item["st"]
+                file_sha = item["file_sha"]
+                lrc_rel = item["lrc_rel"]
+                lrc_sha = item["lrc_sha"]
                 sf_id = prev_sf["id"] if prev_sf else f"sf-{hashlib.sha256(f'{root_id}|{rel_path}'.encode()).hexdigest()[:16]}"
+                prev_rec_id = prev_sf.get("recording_version_id") if prev_sf else None
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO source_files (
                         id, root_id, rel_path, size_bytes, mtime_ns, file_sha,
                         availability, recording_version_id, lrc_rel_path, lrc_sha, reason, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'corrupt', NULL, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'corrupt', ?, ?, ?, ?, ?)
                     """,
-                    (sf_id, root_id, rel_path, st.st_size, st.st_mtime_ns, file_sha, lrc_rel, lrc_sha, str(exc), now_iso),
+                    (sf_id, root_id, rel_path, st.st_size, st.st_mtime_ns, file_sha, prev_rec_id, lrc_rel, lrc_sha, item["error"], now_iso),
                 )
                 res.corrupt_files += 1
-                res.details.append({"relPath": rel_path, "category": "corrupt", "reason": str(exc)})
+                res.details.append({"relPath": rel_path, "category": "corrupt", "reason": item["error"]})
                 continue
 
-            lrc_info = (
-                parse_lrc_credits(lrc_path.read_text(encoding="utf-8", errors="replace"))
-                if lrc_path.is_file()
-                else None
-            )
+            # kind == "probed"
+            st = item["st"]
+            file_sha = item["file_sha"]
+            meta = item["meta"]
+            lrc_rel = item["lrc_rel"]
+            lrc_sha = item["lrc_sha"]
+            lrc_info = item["lrc_info"]
 
             # Case A: Same rel_path replaced with DIFFERENT content_sha -> retire old A, create brand new unapproved B
             is_replaced = bool(prev_sf and prev_sf.get("file_sha") and prev_sf["file_sha"] != file_sha)
@@ -620,7 +973,6 @@ def scan_library_snapshot(
                     """,
                     (now_iso, old_rec_id),
                 )
-                # Also retire legacy tracks row at rel_path without losing old track ID/history
                 old_track = conn.execute("SELECT id FROM tracks WHERE rel_path = ?", (rel_path,)).fetchone()
                 if old_track:
                     conn.execute(
@@ -639,7 +991,6 @@ def scan_library_snapshot(
                 sf_id = prev_sf["id"] if prev_sf else f"sf-{hashlib.sha256(f'{root_id}|{rel_path}'.encode()).hexdigest()[:16]}"
 
                 if file_sha in disappeared_by_sha:
-                    # Moved / renamed! Update old source_file to moved and link new path while preserving approvals
                     old_rel = disappeared_by_sha.pop(file_sha)
                     conn.execute(
                         "DELETE FROM source_files WHERE root_id = ? AND rel_path = ?",
@@ -654,13 +1005,21 @@ def scan_library_snapshot(
                         """,
                         (sf_id, root_id, rel_path, st.st_size, st.st_mtime_ns, file_sha, rec_id, lrc_rel, lrc_sha, old_rel, now_iso),
                     )
-                    # Keep legacy tracks rel_path synced for moved file
-                    conn.execute(
-                        "UPDATE tracks SET rel_path = ?, playable = 1, disabled_reason = NULL, updated_at = ? WHERE content_hash = ?",
-                        (rel_path, now_iso, file_sha),
-                    )
                     res.moved_files += 1
                     res.details.append({"relPath": rel_path, "category": "moved", "recordingId": rec_id, "from": old_rel})
+                elif prev_sf and prev_sf.get("availability") != "available":
+                    # Restored file at same path after missing/corrupt! Preserve existing approval.
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO source_files (
+                            id, root_id, rel_path, size_bytes, mtime_ns, file_sha,
+                            availability, recording_version_id, lrc_rel_path, lrc_sha, reason, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, 'restored', ?)
+                        """,
+                        (sf_id, root_id, rel_path, st.st_size, st.st_mtime_ns, file_sha, rec_id, lrc_rel, lrc_sha, now_iso),
+                    )
+                    res.unchanged_files += 1
+                    res.details.append({"relPath": rel_path, "category": "restored", "recordingId": rec_id})
                 else:
                     # Exact duplicate file at a second path! Link source_file without inflating pool weight
                     conn.execute(
@@ -682,7 +1041,6 @@ def scan_library_snapshot(
             work_key = make_work_key(meta["artist"], meta["title"])
             lrc_conflict = 1 if (lrc_info and lrc_info["lrcVocalConflict"]) else 0
 
-            # Check version conflict (same work_key already exists with a different content_sha and same or ambiguous version_tag)
             has_version_conflict = False
             reason_codes: list[str] = []
             if work_key in existing_work_keys:
@@ -774,33 +1132,19 @@ def scan_library_snapshot(
                 (sf_id, root_id, rel_path, st.st_size, st.st_mtime_ns, file_sha, rec_id, lrc_rel, lrc_sha, now_iso),
             )
 
-            # Sync into legacy tracks table (id = rec_id so plan_events.track_id matches recording_version_id!)
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO tracks (
-                    id, recording_key, work_key, rel_path, content_hash, bytes, mtime_ns,
-                    duration_samples_48k, title, artist, tags_json, loudness_lufs, true_peak_dbtp,
-                    intro_safe_ms, first_vocal_ms, playable, disabled_reason, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
-                """,
-                (
-                    rec_id,
-                    f"rec-{file_sha[:16]}",
-                    work_key,
-                    rel_path,
-                    file_sha,
-                    st.st_size,
-                    st.st_mtime_ns,
-                    meta["duration_samples_48k"],
-                    meta["title"],
-                    meta["artist"],
-                    json.dumps(meta["source_tags"], ensure_ascii=False),
-                    meta["loudness_lufs"],
-                    meta["true_peak_dbtp"],
-                    1 if playout_eligibility == "eligible" else 0,
-                    None if playout_eligibility == "eligible" else ",".join(reason_codes),
-                    now_iso,
-                ),
+            # Sync into legacy tracks table & explicitly migrate any legacy same-content `trk-*` rows
+            _migrate_legacy_track_row(
+                conn=conn,
+                rec_id=rec_id,
+                file_sha=file_sha,
+                work_key=work_key,
+                rel_path=rel_path,
+                size_bytes=st.st_size,
+                mtime_ns=st.st_mtime_ns,
+                meta=meta,
+                playable=1 if playout_eligibility == "eligible" else 0,
+                disabled_reason=None if playout_eligibility == "eligible" else ",".join(reason_codes),
+                now_iso=now_iso,
             )
 
             _upsert_local_facts(conn, rec_id, meta, lrc_info, file_sha, lrc_sha, now_iso)
@@ -840,6 +1184,9 @@ def scan_library_snapshot(
                         "UPDATE source_files SET availability = 'missing', reason = 'missing_file', updated_at = ? WHERE id = ?",
                         (now_iso, sf["id"]),
                     )
+
+        # Reconcile per-recording availability across all source_files (handles partial missing, copies, and recovery)
+        _reconcile_recording_availability(conn, now_iso)
 
         unique_rec_count = conn.execute(
             "SELECT COUNT(*) AS c FROM recording_versions WHERE local_availability = 'available'"

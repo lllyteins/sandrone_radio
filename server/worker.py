@@ -185,6 +185,18 @@ def worker_tick(
                 )
                 if snap_res.status.startswith("aborted_"):
                     actions.append(f"scan_aborted_snapshot_preserved:{snap_res.status}")
+                    fail_job(
+                        config.db_path,
+                        job,
+                        f"scan_aborted:{snap_res.status}:{snap_res.error_reason or ''}",
+                    )
+                    return {
+                        "nowLocal": now_dt.isoformat(),
+                        "targetDate": tomorrow,
+                        "revision": target_rev,
+                        "holidayTag": holiday_tag,
+                        "actions": actions,
+                    }
                 elif auto_expand_pool:
                     add_all_playable_tracks_to_pool(config.db_path, effective_pool)
                 plan = generate_day_plan(

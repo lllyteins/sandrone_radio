@@ -147,7 +147,19 @@ def _load_pool_candidates(conn, pool_id: str) -> list[dict[str, Any]]:
             pm.source_work, pm.intro_safe_ms
         FROM pool_members pm
         JOIN tracks t ON t.id = pm.track_id
-        WHERE pm.pool_id = ? AND t.playable = 1 AND pm.banned = 0 AND t.duration_samples_48k > 0
+        LEFT JOIN recording_versions rv ON rv.id = t.id
+        WHERE pm.pool_id = ?
+          AND t.playable = 1
+          AND pm.banned = 0
+          AND t.duration_samples_48k > 0
+          AND (
+              rv.id IS NULL
+              OR (
+                  rv.local_availability = 'available'
+                  AND rv.owner_approval = 'approved'
+                  AND rv.playout_eligibility = 'eligible'
+              )
+          )
         ORDER BY t.id ASC
         """,
         (pool_id,),

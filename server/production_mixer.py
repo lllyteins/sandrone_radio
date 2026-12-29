@@ -165,7 +165,14 @@ def preflight_production_plan(
         # Verify every music track exists & matches content_hash, and every B event has a real asset
         tracks = {
             r["id"]: dict(r)
-            for r in conn.execute("SELECT id, rel_path, content_hash, playable FROM tracks").fetchall()
+            for r in conn.execute(
+                """
+                SELECT t.id, t.rel_path, t.content_hash, t.playable,
+                       rv.id AS rv_id, rv.local_availability, rv.owner_approval, rv.playout_eligibility
+                FROM tracks t
+                LEFT JOIN recording_versions rv ON rv.id = t.id
+                """
+            ).fetchall()
         }
         checked_track_hashes: dict[str, bool] = {}
         has_playable_content = False
@@ -176,6 +183,16 @@ def preflight_production_plan(
                 tr = tracks.get(tid)
                 if not tr or not tr["playable"]:
                     reasons.append(f"Event {ev['event_id']} references missing/unplayable track {tid}")
+                    continue
+                if tr.get("rv_id") is not None and (
+                    tr.get("local_availability") != "available"
+                    or tr.get("owner_approval") != "approved"
+                    or tr.get("playout_eligibility") != "eligible"
+                ):
+                    reasons.append(
+                        f"Event {ev['event_id']} recording {tid} not eligible "
+                        f"(availability={tr.get('local_availability')}, approval={tr.get('owner_approval')}, eligibility={tr.get('playout_eligibility')})"
+                    )
                     continue
                 tpath = music_root / tr["rel_path"]
                 if not tpath.is_file():
