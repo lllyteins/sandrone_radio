@@ -10,7 +10,9 @@
 | 前端单测与回归 | 时间轴、Web Speech、面板状态保留、被动缩屏 `inert`、刷新静音门禁、绝对截止睡眠定时、转屏相位与唤醒重试（7 文件 37 项） | `npm test` | 【已通过 · 离线 jsdom】 |
 | 前端类型与生产构建 | TypeScript 严格检查 + Vite 打包 | `npm run typecheck && npm run build` | 【已通过 · 离线】 |
 | 后端全套回归 | M0/M1/M2 全套（含只读曲库、四层快照、LRC 冲突、严格事实绑定、容量预检、租约 epoch、20:00→22:00 跨 tick 发布、3 秒短片拦截、TTS 隔离、48k 交叠试听） | `.venv/bin/python -m pytest -v tests_py/` | 【已通过 · 离线（局部单测不等同生产闭环，缺口见 `ROADMAP.md`）】 |
-| TTS 批量管道契约 | 双包幂等、缺收据、损坏包、错日、308 续传、上传失败不发收据、会话释放、真实服务端 importer（8 项） | `RADIO_SERVER_ROOT="$PWD" .venv/bin/python tools/tts/test_pipeline.py` | 【已通过 · 离线替身 + 真实 importer】 |
+| TTS 批量管道契约（预览） | 双包幂等、缺收据、损坏包、错日、308 续传、上传失败不发收据、会话释放、真实服务端 importer（8 项） | `PYTHONPATH="$PWD" RADIO_SERVER_ROOT="$PWD" .venv/bin/python tools/tts/test_pipeline.py` | 【已通过 · 离线替身 + 真实 importer】 |
+| 私有语音批处理与本机审批 | 101 行双包去重（100 take）、32k→24k 参考重采样、本地 review SHA 审批、缓存篡改/旧稿/过期会话清理（9 项） | `PYTHONPATH="$PWD" .venv/bin/python tools/tts/test_private_batch.py` | 【已通过 · 合成 PCM + 真实 SQLite/ZIP】 |
+| Delivery 11 审批/Worker/E-05 回归 | 拒绝外来 preview ZIP 自授 `publishable=true`、`revoke_tts_review` 撤销、`worker` 断点续导与 `E-05` 双行逐句事实归属（3 项） | `.venv/bin/python -m pytest -v tests_py/test_iter11_approval_worker_e05.py` | 【已通过 · 离线】 |
 | 舞台媒体完整性 | `public/radio/` 与 `dist/radio/` 尺寸、24fps、720 帧、30.000s、48k AAC 及全解码校验 | `.venv/bin/python scripts/verify_stage_media.py` | 【已通过 · FFmpeg 实测】 |
 | 10 分钟 48k 交叠样带 | 600s 48kHz 双声道、响度/真峰、最终解码 AAC 双频检出 | `.venv/bin/python -m server.cli build-audition-10m` | 【已通过 · 合成信号】 |
 | Docker Compose 配置 | 零密钥冷启配置语法校验 | `docker compose --env-file .env.example config --quiet` | 【已通过 · 配置校验】 |

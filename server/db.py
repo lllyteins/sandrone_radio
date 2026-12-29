@@ -359,6 +359,30 @@ CREATE TABLE IF NOT EXISTS line_fact_refs (
     scope_kind TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS tts_review_wavs (
+    cache_key TEXT PRIMARY KEY,
+    wav_sha TEXT NOT NULL,
+    run TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tts_reviews (
+    run TEXT PRIMARY KEY,
+    service_date TEXT,
+    revision TEXT,
+    review_sha TEXT,
+    reviewer TEXT,
+    approved_at TEXT,
+    rights_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tts_review_revocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run TEXT NOT NULL,
+    revoked_at TEXT NOT NULL,
+    revoked_by TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_plan_events_day_rev ON plan_events(service_date, revision, seq);
 CREATE INDEX IF NOT EXISTS idx_plan_lines_day_rev ON plan_lines(service_date, revision, event_id, seq);
 CREATE INDEX IF NOT EXISTS idx_play_history_time ON play_history(played_at_ms);
@@ -367,6 +391,7 @@ CREATE INDEX IF NOT EXISTS idx_fact_records_scope ON fact_records(scope_kind, sc
 CREATE INDEX IF NOT EXISTS idx_event_music_links_speech ON event_music_links(speech_event_id);
 CREATE INDEX IF NOT EXISTS idx_event_music_links_music ON event_music_links(music_event_id);
 CREATE INDEX IF NOT EXISTS idx_line_fact_refs_line ON line_fact_refs(line_id);
+CREATE INDEX IF NOT EXISTS idx_tts_review_wavs_run ON tts_review_wavs(run);
 """
 
 
@@ -404,7 +429,7 @@ def init_db(db_path: Path) -> None:
         _ensure_column(conn, "voice_takes", "approved_at", "TEXT")
         _ensure_column(conn, "voice_takes", "approved_by", "TEXT")
         conn.execute(
-            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')"
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3')"
         )
         conn.commit()
     finally:

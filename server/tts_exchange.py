@@ -392,11 +392,18 @@ def import_tts_zip(
         raw_publishable = cues_doc.get("publishable")
         if not isinstance(raw_publishable, bool):
             raise ValueError("cues.json 'publishable' must be a strict boolean (true/false)")
-        publishable = raw_publishable
+
+        # Local NAS manifest purpose is authoritative; a foreign ZIP can NEVER self-promote a preview pack to production!
+        manifest_purpose = str(manifest.get("purpose") or "preview").strip().lower()
+        if manifest_purpose not in ("preview", "production"):
+            raise ValueError(f"Unsupported manifest purpose: {manifest_purpose!r}")
+        if manifest_purpose != "production" and raw_publishable:
+            raise ValueError("Foreign ZIP cannot self-grant publishable=true for a non-production manifest")
+        publishable = bool(raw_publishable and manifest_purpose == "production")
         if require_publishable and not publishable:
             raise ValueError("ZIP is marked publishable=false and cannot be promoted to production")
 
-        take_purpose = "production" if publishable else "preview"
+        take_purpose = manifest_purpose
 
         got_voice = str(cues_doc.get("voice") or "").strip()
         if not got_voice or got_voice != voice_version:
@@ -563,3 +570,80 @@ def import_tts_zip(
         publishable=publishable,
         all_plan_lines_voiced=all_voiced,
     )
+
+
+def revoke_tts_review(
+    db_path: Path,
+    run_id: str,
+    revoked_by: str,
+    reason: str = "owner_revoked",
+) -> dict[str, Any]:
+    """
+    Audited local revocation of a previously approved TTS run:
+    - Records revocation in tts_review_revocations
+    - Marks associated voice_takes as publishable=0, approved_at=NULL, approved_by=NULL
+    - Invalidates bound plan_lines (publishable=0, take_id=NULL, status='pending_voice')
+    - Downgrades unpublished day_plans from 'validated' back to 'awaiting_voice'
+    - NEVER alters an already-published broadcast file.
+    """
+    init_db(db_path)
+    if not revoked_by or not revoked_by.strip():
+        raise ValueError("revoked_by is required")
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with db_session(db_path) as conn:
+        rev_row = conn.execute("SELECT * FROM tts_reviews WHERE run = ?", (run_id,)).fetchone()
+        if not rev_row:
+            raise ValueError(f"tts_review run {run_id!r} not found")
+
+        wav_rows = conn.execute(
+            "SELECT cache_key FROM tts_review_wavs WHERE run = ?",
+            (run_id,),
+        ).fetchall()
+        cache_keys = [r["cache_key"] for r in wav_rows]
+        take_ids = [f"tk-{ck}" for ck in cache_keys]
+
+        revoked_takes = 0
+        revoked_lines = 0
+        if cache_keys:
+            q_ck = ",".join("?" for _ in cache_keys)
+            revoked_takes = conn.execute(
+                f"UPDATE voice_takes SET publishable = 0, approved_at = NULL, approved_by = NULL WHERE cache_key IN ({q_ck})",
+                cache_keys,
+            ).rowcount
+            q_tk = ",".join("?" for _ in take_ids)
+            revoked_lines = conn.execute(
+                f"""
+                UPDATE plan_lines
+                SET publishable = 0, take_id = NULL, status = 'pending_voice'
+                WHERE take_id IN ({q_tk})
+                """,
+                take_ids,
+            ).rowcount
+
+        conn.execute(
+            """
+            UPDATE day_plans
+            SET status = 'awaiting_voice', updated_at = ?
+            WHERE service_date = ? AND revision = ? AND status IN ('validated', 'ready')
+            """,
+            (now_iso, rev_row["service_date"], rev_row["revision"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO tts_review_revocations (run, revoked_at, revoked_by, reason)
+            VALUES (?, ?, ?, ?)
+            """,
+            (run_id, now_iso, revoked_by.strip(), reason.strip() or "owner_revoked"),
+        )
+
+    return {
+        "run": run_id,
+        "serviceDate": rev_row["service_date"],
+        "revision": rev_row["revision"],
+        "revokedTakes": revoked_takes,
+        "revokedLines": revoked_lines,
+        "revokedBy": revoked_by.strip(),
+        "revokedAt": now_iso,
+    }
+

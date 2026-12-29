@@ -101,21 +101,31 @@ def worker_tick(
     target_date: str | None = None,
     voice_version: str | None = None,
     reference_id: str = "",
+    strict_capacity: bool | None = None,
 ) -> dict[str, Any]:
     """
     Single idempotent pass of the NAS daily production worker driven strictly by persistent DB state:
-    - 08:00+ : if no plan exists -> scan_and_plan -> status='draft'
-    - 09:00+ : if status == 'draft' -> script_and_export -> status='scripted'/'awaiting_voice'
+    - 08:00+ : if no plan exists -> snapshot scan & plan -> status='draft'
+    - 09:00+ :
+        1) if status == 'draft' -> script -> status='scripted'
+        2) if status == 'scripted' -> export_tts -> status='awaiting_voice' (resumable if export failed!)
     - 18:00+ : if status in ('scripted','awaiting_voice','preview_voiced','validated') -> voice check
     - 20:00+ : if status == 'validated' -> preflight & render -> status='ready'
     - 22:00+ : if status == 'ready' -> independently verify & atomic publish -> status='published'
     - status == 'published' (or already in published_days for target revision) -> idempotent no-op.
     Never relies on in-memory `render_ok` across ticks or restarts, and fences all job commits with owner+epoch.
     """
+    from .library import scan_library_snapshot
+
     config.ensure_dirs()
     init_db(config.db_path)
     owner = lease_owner or make_worker_owner()
     effective_pool = pool_id or os.environ.get("RADIO_WORKER_POOL_ID", "default")
+    eff_strict_cap = (
+        strict_capacity
+        if strict_capacity is not None
+        else os.environ.get("RADIO_WORKER_STRICT_CAPACITY", "0").strip().lower() in ("1", "true", "yes")
+    )
 
     hb_file = config.state_dir / "worker_heartbeat.txt"
 
@@ -160,15 +170,22 @@ def worker_tick(
 
     plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
-    # 08:00+ Scan library & plan tomorrow if no plan exists yet
+    # 08:00+ Snapshot-protected scan & plan tomorrow if no plan exists yet
     if hour >= 8 and plan_status is None:
         job = acquire_or_reuse_job(
             config.db_path, tomorrow, target_rev, "scan_and_plan", f"{tomorrow}-{effective_pool}", lease_owner=owner
         )
         if not job.already_completed:
             try:
-                scan_music_library(config.music_dir, config.db_path)
-                if auto_expand_pool:
+                snap_res = scan_library_snapshot(
+                    config.music_dir,
+                    config.db_path,
+                    root_id="default",
+                    auto_approve_pool=effective_pool if auto_expand_pool else None,
+                )
+                if snap_res.status.startswith("aborted_"):
+                    actions.append(f"scan_aborted_snapshot_preserved:{snap_res.status}")
+                elif auto_expand_pool:
                     add_all_playable_tracks_to_pool(config.db_path, effective_pool)
                 plan = generate_day_plan(
                     config.db_path,
@@ -178,6 +195,7 @@ def worker_tick(
                     revision=target_rev,
                     tz_name=config.timezone,
                     holiday_tag=holiday_tag,
+                    strict_capacity=eff_strict_cap,
                 )
                 heartbeat_job(config.db_path, job)
                 _touch_heartbeat()
@@ -193,14 +211,35 @@ def worker_tick(
                 actions.append(f"plan_failed:{exc}")
         plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
-    # 09:00+ Script & export TTS ONLY if plan_status == 'draft'
+    # 09:00+ Checkpoint A: Write scripts ONLY if plan_status == 'draft'
     if hour >= 9 and plan_status == "draft":
         job = acquire_or_reuse_job(
-            config.db_path, tomorrow, target_rev, "script_and_export", f"{tomorrow}-{target_rev}", lease_owner=owner
+            config.db_path, tomorrow, target_rev, "script", f"{tomorrow}-{target_rev}", lease_owner=owner
         )
         if not job.already_completed:
             try:
                 rep = generate_scripts_for_day_plan(config.db_path, tomorrow, target_rev)
+                heartbeat_job(config.db_path, job)
+                _touch_heartbeat()
+                complete_job(config.db_path, job, {"lines": rep.total_lines})
+                actions.append(f"scripted:{tomorrow}/{target_rev}")
+            except LeaseLostError as exc:
+                actions.append(f"script_lease_lost:{exc}")
+            except Exception as exc:
+                try:
+                    fail_job(config.db_path, job, str(exc))
+                except LeaseLostError:
+                    pass
+                actions.append(f"script_failed:{exc}")
+        plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
+
+    # 09:00+ Checkpoint B: Export TTS independently when plan_status == 'scripted' (resumable if export failed!)
+    if hour >= 9 and plan_status == "scripted":
+        job = acquire_or_reuse_job(
+            config.db_path, tomorrow, target_rev, "export_tts", f"{tomorrow}-{target_rev}", lease_owner=owner
+        )
+        if not job.already_completed:
+            try:
                 eff_voice = voice_version or os.environ.get("RADIO_VOICE_VERSION", "ch0713-production-v1")
                 exp = export_tts_packages(
                     config.db_path,
@@ -212,16 +251,16 @@ def worker_tick(
                 )
                 heartbeat_job(config.db_path, job)
                 _touch_heartbeat()
-                complete_job(config.db_path, job, {"lines": rep.total_lines, "exportedPacks": len(exp.packs)})
-                actions.append(f"scripted_and_exported:{tomorrow}/{target_rev}")
+                complete_job(config.db_path, job, {"exportedPacks": len(exp.packs)})
+                actions.append(f"exported_tts:{tomorrow}/{target_rev}:packs={len(exp.packs)}")
             except LeaseLostError as exc:
-                actions.append(f"script_lease_lost:{exc}")
+                actions.append(f"export_lease_lost:{exc}")
             except Exception as exc:
                 try:
                     fail_job(config.db_path, job, str(exc))
                 except LeaseLostError:
                     pass
-                actions.append(f"script_failed:{exc}")
+                actions.append(f"export_failed:{exc}")
         plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
     # 18:00+ Voice completeness check (only while awaiting voice / validated)

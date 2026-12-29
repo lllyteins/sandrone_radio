@@ -1,4 +1,4 @@
-"""CH0713 Qwen3-TTS single-GPU worker. Synthetic test voice only. No credentials in source."""
+"""CH0713 Qwen3-TTS single-GPU worker. Lab preview or explicitly configured candidate; never approves. No credentials in source."""
 import gc, hashlib, io, json, os, sys, time, zipfile
 from pathlib import Path
 
@@ -56,8 +56,28 @@ def wav(arr, sr):
     return buf.getvalue()
 
 class Engine:
-    def __init__(self):
+    def __init__(self, private=None):
         torch.manual_seed(713)
+        self.voice = VOICE
+        if private is not None:
+            from scipy.signal import resample_poly
+            ref = Path("reference.wav")
+            data = ref.read_bytes()
+            self.ref_id = sha(data)
+            self.voice = private["voiceVersion"]
+            if self.ref_id != private["referenceId"] or self.voice == VOICE:
+                raise ValueError("wrong candidate profile")
+            samples, rate = sf.read(io.BytesIO(data), dtype="float32")
+            if rate not in (24000, 32000) or samples.ndim != 1 or not 3*rate <= len(samples) <= 12*rate:
+                raise ValueError("bad candidate reference")
+            if rate == 32000:
+                samples = resample_poly(samples, 3, 4).astype("float32")
+            self.model = load("1.7B-Base")
+            self.prompt = self.model.create_voice_clone_prompt(
+                ref_audio=(samples,24000), x_vector_only_mode=True)
+            self.reuse = {}
+            torch.cuda.synchronize()
+            return
         ref = Path("test-reference-ja.wav")
         if not ref.exists():
             m = load("0.6B-CustomVoice")
@@ -123,9 +143,26 @@ def render(engine, req, batch, target):
         torch.cuda.empty_cache()
         mid = len(indices)//2
         group(indices[:mid]); group(indices[mid:])
-    for i in range(0,len(lines),batch):
-        group(order[i:i+batch])
-    doc = dict(jobId=req["jobId"],voice=VOICE,referenceId=engine.ref_id,model=CKPT["1.7B-Base"],
+    # Keep only repeated private lines for this run. Identical script keys need identical PCM.
+    if hasattr(engine, "reuse"):
+        seen = {}
+        for i in order:
+            seen.setdefault((req["seed"], lines[i]["text"]), i)
+        todo = [i for key,i in seen.items() if key not in engine.reuse]
+        for start in range(0,len(todo),batch):
+            group(todo[start:start+batch])
+        for i,r in enumerate(lines):
+            key = (req["seed"], r["text"])
+            if key in engine.reuse:
+                clips[i] = engine.reuse[key]
+            else:
+                clips[i] = clips[seen[key]]
+                if key in engine.repeated:
+                    engine.reuse[key] = clips[i]
+    else:
+        for i in range(0,len(lines),batch):
+            group(order[i:i+batch])
+    doc = dict(jobId=req["jobId"],voice=getattr(engine,"voice",VOICE),referenceId=engine.ref_id,model=CKPT["1.7B-Base"],
                sampleRate=24000,seed=req["seed"],publishable=False,requestSha256=sha(encode(req)),cues=[])
     with zipfile.ZipFile(target,"w",compression=zipfile.ZIP_DEFLATED,compresslevel=2) as archive:
         for i,r in enumerate(lines):
@@ -186,7 +223,21 @@ def main():
         report=dict(gpu=torch.cuda.get_device_name(),torch=str(torch.__version__),
                     totalMiB=round(torch.cuda.get_device_properties(0).total_memory/2**20),ckpt=CKPT)
         print("GPU",report,flush=True)
-        engine=Engine()
+        private = None
+        if "--lab" not in sys.argv:
+            task = json.loads(Path("task.json").read_bytes())
+            private = task.get("candidate")
+            if private is not None:
+                if private["referenceId"] != task["referenceId"] or "T4" not in torch.cuda.get_device_name():
+                    raise ValueError("wrong candidate task or GPU")
+                if any(p["request"]["candidate"] != private for p in task["packs"]):
+                    raise ValueError("mixed candidate profiles")
+        engine=Engine(private)
+        if private is not None:
+            from collections import Counter
+            counts = Counter((p["request"]["seed"], r["text"]) for p in task["packs"]
+                             for r in p["request"]["lines"])
+            engine.repeated = {k for k,n in counts.items() if n > 1}
         report["referenceId"]=engine.ref_id
         report["coldSec"]=round(clock()-START,3)
         if "--lab" in sys.argv:
