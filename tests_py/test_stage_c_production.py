@@ -95,9 +95,15 @@ def test_stage_c_streaming_render_publish_rollback_evergreen_and_midnight_rollov
     rb = rollback_service_date(cfg, "2026-12-29", strict_production_qc=False)
     assert rb["rolledBackToRevision"] == "r001"
 
-    # Build Day 2 (2026-12-30) and undated Evergreen emergency programme
+    # Build Day 2 (2026-12-30) and stage an approved undated Evergreen asset bundle
     build_demo_90s_broadcast(cfg, service_date="2026-12-30", revision="r001")
     publish_revision(cfg, "2026-12-30", "r001", strict_production_qc=False)
+    ev_src = cfg.resolved_assets_dir / "evergreen"
+    ev_src.parent.mkdir(parents=True, exist_ok=True)
+    # Prepare an explicit undated evergreen bundle in assets/evergreen (simulating owner-approved asset)
+    ev_tmp = build_demo_90s_broadcast(cfg, service_date="evergreen", revision="r001-evergreen", mode="evergreen")
+    shutil.copytree(ev_tmp.media_path.parent, ev_src)
+    shutil.rmtree(ev_tmp.media_path.parent)
     build_and_publish_evergreen(cfg)
 
     # 3. Verify UTC+8 midnight rollover: 23:59:55 on 12-29 -> 00:00:05 on 12-30 -> 00:00:05 on 12-31 (evergreen!)
