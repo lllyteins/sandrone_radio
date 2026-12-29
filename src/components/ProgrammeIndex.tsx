@@ -9,12 +9,17 @@ import {
   LIBRARY_CATEGORY_LABELS,
   LIBRARY_TRACKS,
 } from '../data/libraryTracks';
-import type { LibraryCategory, ProgrammeEvent, ProgrammeMode } from '../types/radio';
+import type { LibraryCategory, ProgrammeDataset, ProgrammeEvent, ProgrammeMode } from '../types/radio';
 import { formatDurationMs } from '../engine/timeline';
 
 interface ProgrammeIndexProps {
   currentMode: ProgrammeMode;
   onJumpToHourEvent: (event: ProgrammeEvent) => void;
+  onClose?: () => void;
+  showHeaderClose?: boolean;
+  /** Optional live dataset when rendered inside live radio mode */
+  liveDataset?: ProgrammeDataset | null;
+  isLiveRadio?: boolean;
 }
 
 type IndexTab = 'specials' | 'library' | 'editorial';
@@ -28,15 +33,24 @@ const CATEGORY_TABS: { key: LibraryCategory | 'ALL'; label: string }[] = [
   { key: 'G', label: '提瓦特' },
 ];
 
-export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeIndexProps) {
+export function ProgrammeIndex({
+  currentMode,
+  onJumpToHourEvent,
+  onClose,
+  showHeaderClose = false,
+  liveDataset = null,
+  isLiveRadio = false,
+}: ProgrammeIndexProps) {
   const [activeTab, setActiveTab] = useState<IndexTab>('specials');
   const [showFullTonight, setShowFullTonight] = useState(false);
   const [libCategory, setLibCategory] = useState<LibraryCategory | 'ALL'>('ALL');
   const [libQuery, setLibQuery] = useState('');
 
+  const sourceDataset = isLiveRadio && liveDataset ? liveDataset : HOUR_20261229_DATASET;
+
   const specialEvents = useMemo(
-    () => HOUR_20261229_DATASET.events.filter((e) => e.isSpecial),
-    []
+    () => sourceDataset.events.filter((e) => e.isSpecial),
+    [sourceDataset]
   );
 
   const filteredTracks = useMemo(
@@ -48,36 +62,50 @@ export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeInde
     <section className="panel-card panel-card--index" aria-label="特别节目与候选曲库">
       <div className="panel-head">
         <div className="panel-head__left">
-          <h2 className="panel-title">特别节目 · 编排示例</h2>
+          <h2 className="panel-title">{isLiveRadio ? '特别节目 / 曲库' : '特别节目 · 编排示例'}</h2>
         </div>
-        <div className="index-tabs" role="tablist" aria-label="节目编排与曲库切换">
-          <button
-            type="button"
-            role="tab"
-            className={`index-tab ${activeTab === 'specials' ? 'is-active' : ''}`}
-            aria-selected={activeTab === 'specials'}
-            onClick={() => setActiveTab('specials')}
-          >
-            栏目
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className={`index-tab ${activeTab === 'library' ? 'is-active' : ''}`}
-            aria-selected={activeTab === 'library'}
-            onClick={() => setActiveTab('library')}
-          >
-            曲库 32
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className={`index-tab ${activeTab === 'editorial' ? 'is-active' : ''}`}
-            aria-selected={activeTab === 'editorial'}
-            onClick={() => setActiveTab('editorial')}
-          >
-            手记
-          </button>
+        <div className="panel-head__right">
+          <div className="index-tabs" role="tablist" aria-label="节目编排与曲库切换">
+            <button
+              type="button"
+              role="tab"
+              className={`index-tab ${activeTab === 'specials' ? 'is-active' : ''}`}
+              aria-selected={activeTab === 'specials'}
+              onClick={() => setActiveTab('specials')}
+            >
+              栏目
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className={`index-tab ${activeTab === 'library' ? 'is-active' : ''}`}
+              aria-selected={activeTab === 'library'}
+              onClick={() => setActiveTab('library')}
+            >
+              曲库 32
+            </button>
+            {!isLiveRadio && (
+              <button
+                type="button"
+                role="tab"
+                className={`index-tab ${activeTab === 'editorial' ? 'is-active' : ''}`}
+                aria-selected={activeTab === 'editorial'}
+                onClick={() => setActiveTab('editorial')}
+              >
+                手记
+              </button>
+            )}
+          </div>
+          {showHeaderClose && onClose && (
+            <button
+              type="button"
+              className="panel-close-btn"
+              onClick={onClose}
+              aria-label="收起特别节目与曲库"
+            >
+              收起
+            </button>
+          )}
         </div>
       </div>
 
@@ -85,7 +113,9 @@ export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeInde
         {activeTab === 'specials' && (
           <div className="index-section">
             <p className="index-caption">
-              2026-12-29 年末特辑《那颗星先别摘》 · 静态编排示例（非实时播出）
+              {isLiveRadio
+                ? `${sourceDataset.title} · ${sourceDataset.subtitle}`
+                : '2026-12-29 年末特辑《那颗星先别摘》 · 静态编排示例（非实时播出）'}
             </p>
 
             <div className="special-cards">
@@ -93,7 +123,7 @@ export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeInde
                 <article key={ev.id} className="special-card">
                   <div className="special-card__head">
                     <span className="special-card__time">{ev.stationTime}</span>
-                    <span className="special-card__code">{ev.code}</span>
+                    {!isLiveRadio && <span className="special-card__code">{ev.code}</span>}
                     <span className="special-card__sub">{ev.subtitle}</span>
                   </div>
                   <h3 className="special-card__title">{ev.title}</h3>
@@ -107,46 +137,55 @@ export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeInde
                       className="event-card__jump-btn"
                       onClick={() => onJumpToHourEvent(ev)}
                     >
-                      {currentMode === 'hour-20261229' ? '跳至此处预演' : '切至整小时并跳转'}
+                      {isLiveRadio
+                        ? '从此回听'
+                        : currentMode === 'hour-20261229'
+                          ? '跳至此处预演'
+                          : '切至整小时并跳转'}
                     </button>
                   </div>
                 </article>
               ))}
-            </div>
-
-            <div className="tonight-expand">
-              <button
-                type="button"
-                className="tonight-expand__toggle"
-                onClick={() => setShowFullTonight((v) => !v)}
-                aria-expanded={showFullTonight}
-              >
-                {showFullTonight
-                  ? '收起本晚完整编排（29 项）'
-                  : '展开本晚完整编排（29 项 · 14 曲位 52:01）'}
-              </button>
-
-              {showFullTonight && (
-                <ul className="tonight-mini-list">
-                  {HOUR_20261229_DATASET.events.map((ev) => (
-                    <li key={ev.id} className="tonight-mini-row">
-                      <span className="tonight-mini-row__time">{ev.stationTime}</span>
-                      <span className="tonight-mini-row__code">{ev.code}</span>
-                      <span className="tonight-mini-row__title" title={ev.title}>
-                        {ev.title}
-                      </span>
-                      <button
-                        type="button"
-                        className="tonight-mini-row__btn"
-                        onClick={() => onJumpToHourEvent(ev)}
-                      >
-                        前往
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+              {specialEvents.length === 0 && (
+                <p className="index-caption">当前编排暂无特别栏目卡片。</p>
               )}
             </div>
+
+            {!isLiveRadio && (
+              <div className="tonight-expand">
+                <button
+                  type="button"
+                  className="tonight-expand__toggle"
+                  onClick={() => setShowFullTonight((v) => !v)}
+                  aria-expanded={showFullTonight}
+                >
+                  {showFullTonight
+                    ? '收起本晚完整编排（29 项）'
+                    : '展开本晚完整编排（29 项 · 14 曲位 52:01）'}
+                </button>
+
+                {showFullTonight && (
+                  <ul className="tonight-mini-list">
+                    {HOUR_20261229_DATASET.events.map((ev) => (
+                      <li key={ev.id} className="tonight-mini-row">
+                        <span className="tonight-mini-row__time">{ev.stationTime}</span>
+                        <span className="tonight-mini-row__code">{ev.code}</span>
+                        <span className="tonight-mini-row__title" title={ev.title}>
+                          {ev.title}
+                        </span>
+                        <button
+                          type="button"
+                          className="tonight-mini-row__btn"
+                          onClick={() => onJumpToHourEvent(ev)}
+                        >
+                          前往
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -177,7 +216,7 @@ export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeInde
             </div>
 
             <div className="library-count">
-              匹配 {filteredTracks.length} / {LIBRARY_TRACKS.length} 首 · 仅文字元数据，未接外链音源
+              匹配 {filteredTracks.length} / {LIBRARY_TRACKS.length} 首 · 策展建议曲单（非在播音源）
             </div>
 
             <ul className="library-list">
@@ -196,10 +235,12 @@ export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeInde
                   <div className="library-item__title">{track.title}</div>
                   <div className="library-item__credit">{track.credit}</div>
                   <div className="library-item__desc">{track.description}</div>
-                  <div className="library-item__meta">
-                    <span>ID {track.recordingId}</span>
-                    <span>版权未核 · 无本地音源</span>
-                  </div>
+                  {!isLiveRadio && (
+                    <div className="library-item__meta">
+                      <span>ID {track.recordingId}</span>
+                      <span>版权未核 · 无本地音源</span>
+                    </div>
+                  )}
                 </li>
               ))}
               {filteredTracks.length === 0 && (
@@ -209,7 +250,7 @@ export function ProgrammeIndex({ currentMode, onJumpToHourEvent }: ProgrammeInde
           </div>
         )}
 
-        {activeTab === 'editorial' && (
+        {activeTab === 'editorial' && !isLiveRadio && (
           <div className="index-section">
             <p className="index-caption">
               编辑另录稿与后续普通日排播规划（静态参考，不接入实时服务）

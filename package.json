@@ -4,6 +4,9 @@
   "description": "",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
@@ -15,7 +18,10 @@
     "type": "git",
     "url": "git+https://github.com/lllyteins/sandrone_radio.git"
   },
-  "keywords": ["sandrone-radio", "ch0713"],
+  "keywords": [
+    "sandrone-radio",
+    "ch0713"
+  ],
   "bugs": {
     "url": "https://github.com/lllyteins/sandrone_radio/issues"
   },
@@ -25,6 +31,8 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",

@@ -8,15 +8,34 @@ interface ScheduleProps {
   onJumpToEvent: (event: ProgrammeEvent) => void;
   onClose?: () => void;
   showHeaderClose?: boolean;
+  /** When true (official live radio), hides internal codes/debug durations and uses live copy */
+  isLiveRadio?: boolean;
+  /** Optional button to jump back to live station clock when listening in replay */
+  onReturnToLive?: () => void;
+  isBehindLive?: boolean;
 }
 
 const KIND_LABELS: Record<ProgrammeEvent['kind'], string> = {
   S: '报时',
-  M: '音乐位',
-  L: '串词',
+  M: '音乐',
+  L: '口播',
   P: '特别栏目',
   B: '台标',
 };
+
+/**
+ * Strictly public preview text for future/current non-music cards.
+ * NEVER reads director notes (`arrangementNote` / `directorNote`) or future full scripts.
+ */
+export function getPublicEventTeaser(ev: ProgrammeEvent): string {
+  if (ev.teaser && ev.teaser.trim().length > 0) {
+    return ev.teaser.trim();
+  }
+  if (ev.kind === 'B') {
+    return '台标 · 即将播出';
+  }
+  return '即将播出';
+}
 
 export function Schedule({
   dataset,
@@ -24,39 +43,77 @@ export function Schedule({
   onJumpToEvent,
   onClose,
   showHeaderClose = false,
+  isLiveRadio = false,
+  onReturnToLive,
+  isBehindLive = false,
 }: ScheduleProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Map<string, HTMLElement>>(new Map());
-  const programmaticScrollRef = useRef(false);
+  const isProgrammaticScrollRef = useRef(false);
+  const scrollAnimFrameRef = useRef<number | null>(null);
 
   const [autoFollow, setAutoFollow] = useState(true);
   const [expandedPastIds, setExpandedPastIds] = useState<Record<string, boolean>>({});
+  const [expandedDetailIds, setExpandedDetailIds] = useState<Record<string, boolean>>({});
 
-  // Reset expansion state when switching dataset mode
   useEffect(() => {
     setExpandedPastIds({});
+    setExpandedDetailIds({});
     setAutoFollow(true);
   }, [dataset.mode]);
 
-  const scrollToCurrent = useCallback((smooth: boolean) => {
-    const container = listRef.current;
-    const currentId = snapshot.currentEvent?.id;
-    if (!container || !currentId) return;
-    const node = itemRefs.current.get(currentId);
-    if (!node) return;
+  const cancelProgrammaticScroll = useCallback(() => {
+    isProgrammaticScrollRef.current = false;
+    if (scrollAnimFrameRef.current !== null) {
+      cancelAnimationFrame(scrollAnimFrameRef.current);
+      scrollAnimFrameRef.current = null;
+    }
+  }, []);
 
-    const targetTop = Math.max(0, node.offsetTop - container.clientHeight * 0.28);
-    programmaticScrollRef.current = true;
-    container.scrollTo({
-      top: targetTop,
-      behavior: smooth ? 'smooth' : 'auto',
-    });
-    window.setTimeout(() => {
-      programmaticScrollRef.current = false;
-    }, smooth ? 360 : 60);
-  }, [snapshot.currentEvent?.id]);
+  /**
+   * Scroll list so the current event sits cleanly at ~28% from the top of the scroll container,
+   * using getBoundingClientRect() relative to listRef (NOT offsetParent!) and clamping cleanly.
+   */
+  const scrollToCurrent = useCallback(
+    (smooth: boolean) => {
+      const container = listRef.current;
+      const currentId = snapshot.currentEvent?.id;
+      if (!container || !currentId) return;
+      const node = itemRefs.current.get(currentId);
+      if (!node) return;
 
-  // Auto-follow current event near upper 1/3 when autoFollow is active
+      const listRect = container.getBoundingClientRect();
+      const itemRect = node.getBoundingClientRect();
+      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+      const rawTarget =
+        container.scrollTop + (itemRect.top - listRect.top) - container.clientHeight * 0.28;
+      const targetTop = Math.max(0, Math.min(maxScroll, rawTarget));
+
+      isProgrammaticScrollRef.current = true;
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({
+          top: targetTop,
+          behavior: smooth ? 'smooth' : 'auto',
+        });
+      } else {
+        container.scrollTop = targetTop;
+      }
+
+      // Clear programmatic flag once settled; user gestures cancel it immediately
+      if (scrollAnimFrameRef.current !== null) {
+        cancelAnimationFrame(scrollAnimFrameRef.current);
+      }
+      scrollAnimFrameRef.current = requestAnimationFrame(() => {
+        scrollAnimFrameRef.current = requestAnimationFrame(() => {
+          isProgrammaticScrollRef.current = false;
+          scrollAnimFrameRef.current = null;
+        });
+      });
+    },
+    [snapshot.currentEvent?.id]
+  );
+
+  // Auto-follow current event when enabled
   useEffect(() => {
     if (!autoFollow || !snapshot.currentEvent) return;
     scrollToCurrent(true);
@@ -69,34 +126,55 @@ export function Schedule({
       if (!sel || sel.isCollapsed) return;
       const container = listRef.current;
       if (container && sel.anchorNode && container.contains(sel.anchorNode)) {
+        cancelProgrammaticScroll();
         setAutoFollow(false);
       }
     };
     document.addEventListener('selectionchange', handleSelectionChange);
     return () => document.removeEventListener('selectionchange', handleSelectionChange);
+  }, [cancelProgrammaticScroll]);
+
+  useEffect(() => cancelProgrammaticScroll, [cancelProgrammaticScroll]);
+
+  const handleUserIntentPauseFollow = useCallback(() => {
+    cancelProgrammaticScroll();
+    setAutoFollow(false);
+  }, [cancelProgrammaticScroll]);
+
+  const handleScroll = useCallback(() => {
+    if (isProgrammaticScrollRef.current) return;
+    setAutoFollow(false);
   }, []);
 
-  const handleManualScroll = () => {
-    if (programmaticScrollRef.current) return;
-    setAutoFollow(false);
-  };
-
-  const handleLocateCurrent = () => {
+  /**
+   * "回到当前条目" / "定位当前" ONLY scrolls the list; NEVER alters playback clock.
+   * Re-runs once after follow bar collapses so layout height is settled.
+   */
+  const handleLocateCurrent = useCallback(() => {
     setAutoFollow(true);
-    scrollToCurrent(true);
-  };
+    scrollToCurrent(false);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        scrollToCurrent(false);
+      });
+    });
+  }, [scrollToCurrent]);
 
   const toggleExpandPast = (id: string) => {
     setExpandedPastIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const toggleDetail = (id: string) => {
+    setExpandedDetailIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
   return (
-    <section className="panel-card panel-card--schedule" aria-label="正在预演节目流">
+    <section className="panel-card panel-card--schedule" aria-label={isLiveRadio ? '节目单' : '正在预演节目流'}>
       <div className="panel-head">
         <div className="panel-head__left">
-          <h2 className="panel-title">正在预演</h2>
+          <h2 className="panel-title">{isLiveRadio ? '节目单' : '正在预演'}</h2>
           <span className="panel-meta">
-            {dataset.events.length} 项 · {dataset.badge}
+            {isLiveRadio ? `${dataset.events.length} 项` : `${dataset.events.length} 项 · ${dataset.badge}`}
           </span>
         </div>
         <div className="panel-head__right">
@@ -105,9 +183,19 @@ export function Schedule({
               type="button"
               className="locate-btn"
               onClick={handleLocateCurrent}
-              title="仅滚动列表到当前项，不改变播放时间"
+              title="仅滚动列表到当前条目，不改变播放时间"
             >
-              定位当前
+              {isLiveRadio ? '回到当前条目' : '定位当前'}
+            </button>
+          )}
+          {isLiveRadio && isBehindLive && onReturnToLive && (
+            <button
+              type="button"
+              className="locate-btn locate-btn--live"
+              onClick={onReturnToLive}
+              title="追上电台当前播出时刻"
+            >
+              回到正在播出
             </button>
           )}
           {showHeaderClose && onClose && (
@@ -115,7 +203,7 @@ export function Schedule({
               type="button"
               className="panel-close-btn"
               onClick={onClose}
-              aria-label="收起右侧节目单"
+              aria-label="收起节目单"
               title="收起节目单 (Q)"
             >
               收起
@@ -126,16 +214,22 @@ export function Schedule({
 
       {!autoFollow && (
         <div className="schedule-follow-bar" aria-live="polite">
-          已暂停自动跟随 · 可自由翻阅历史，点击「定位当前」回到此刻
+          <span className="schedule-follow-bar__dot" aria-hidden="true" />
+          <span className="schedule-follow-bar__text">
+            {snapshot.currentEvent
+              ? `正在播出：${snapshot.currentEvent.title}`
+              : '已暂停自动跟随'}
+          </span>
         </div>
       )}
 
       <div
         ref={listRef}
         className="schedule-list"
-        onScroll={handleManualScroll}
-        onWheel={() => setAutoFollow(false)}
-        onTouchMove={() => setAutoFollow(false)}
+        onScroll={handleScroll}
+        onWheel={handleUserIntentPauseFollow}
+        onTouchStart={handleUserIntentPauseFollow}
+        onPointerDown={handleUserIntentPauseFollow}
       >
         <ol className="timeline-track">
           {dataset.events.map((ev, index) => {
@@ -144,8 +238,10 @@ export function Schedule({
             const isPast = status === 'past';
             const isFuture = status === 'future';
             const isExpanded = Boolean(expandedPastIds[ev.id]);
+            const isDetailOpen = Boolean(expandedDetailIds[ev.id]);
             const nextEv = index + 1 < dataset.events.length ? dataset.events[index + 1] : null;
             const durationText = formatDurationMs(ev.endMs - ev.startMs);
+            const publicTeaser = getPublicEventTeaser(ev);
 
             return (
               <li
@@ -165,20 +261,29 @@ export function Schedule({
                   <div className="event-card__top">
                     <span className="event-card__time">{ev.stationTime}</span>
                     <span className={`event-card__kind event-card__kind--${ev.kind}`}>
-                      {ev.code} · {KIND_LABELS[ev.kind]}
+                      {isLiveRadio ? KIND_LABELS[ev.kind] : `${ev.code} · ${KIND_LABELS[ev.kind]}`}
                     </span>
                     <span className="event-card__dur">{durationText}</span>
                   </div>
 
-                  <h3 className="event-card__title">{ev.title}</h3>
+                  <h3 className="event-card__title">
+                    <button
+                      type="button"
+                      className="event-card__title-btn"
+                      onClick={() => toggleDetail(ev.id)}
+                      aria-expanded={isDetailOpen}
+                    >
+                      {ev.title}
+                    </button>
+                  </h3>
 
                   {/* Music card: ONLY author/credit, track name, progress, and next item */}
                   {ev.kind === 'M' && (
                     <div className="event-card__music">
                       <div className="event-card__credit">
-                        {ev.credit ?? '本台原创工作名'}
-                        {ev.slotMs ? ` · 预留 ${formatDurationMs(ev.slotMs)}` : ''}
-                        {ev.referenceDurationMs
+                        {ev.credit ?? (isLiveRadio ? '第七频段器乐' : '本台原创工作名')}
+                        {!isLiveRadio && ev.slotMs ? ` · 预留 ${formatDurationMs(ev.slotMs)}` : ''}
+                        {!isLiveRadio && ev.referenceDurationMs
                           ? `（参考录音 ${formatDurationMs(ev.referenceDurationMs)}）`
                           : ''}
                       </div>
@@ -192,29 +297,23 @@ export function Schedule({
                       )}
                       {nextEv && (
                         <div className="event-card__next">
-                          下一项：{nextEv.code} {nextEv.title}
+                          下一项：{isLiveRadio ? nextEv.title : `${nextEv.code} ${nextEv.title}`}
                         </div>
                       )}
                     </div>
                   )}
 
-                  {/* Spoken / Special / Stinger card: strict anti-spoiler rules */}
+                  {/* Spoken / Special / Stinger card: STRICT anti-spoiler (public teaser ONLY) */}
                   {ev.kind !== 'M' && (
                     <div className="event-card__body">
                       {isFuture && (
                         <p className="event-card__teaser">
-                          {ev.teaser
-                            ? `预告：${ev.teaser}`
-                            : ev.spokenLines && ev.spokenLines.length > 0
-                              ? `首句预告：${ev.spokenLines[0]}`
-                              : ev.arrangementNote ?? '即将进入'}
+                          {ev.teaser ? `预告：${publicTeaser}` : publicTeaser}
                         </p>
                       )}
 
                       {isCurrent && (
-                        <p className="event-card__teaser">
-                          {ev.teaser ?? ev.arrangementNote ?? '此刻正在预演'}
-                        </p>
+                        <p className="event-card__teaser">{publicTeaser}</p>
                       )}
 
                       {isPast && (
@@ -244,14 +343,22 @@ export function Schedule({
                     </div>
                   )}
 
+                  {isDetailOpen && isPast && ev.kind === 'M' && (
+                    <p className="event-card__teaser">
+                      已播曲目 · {ev.stationTime} 开始，时长 {durationText}
+                    </p>
+                  )}
+
                   <div className="event-card__actions">
-                    <button
-                      type="button"
-                      className="event-card__jump-btn"
-                      onClick={() => onJumpToEvent(ev)}
-                    >
-                      从这里预演
-                    </button>
+                    {(!isLiveRadio || isPast || isCurrent) && (
+                      <button
+                        type="button"
+                        className="event-card__jump-btn"
+                        onClick={() => onJumpToEvent(ev)}
+                      >
+                        {isLiveRadio ? '从此回听' : '从这里预演'}
+                      </button>
+                    )}
                     {isCurrent && <span className="event-card__now-tag">此刻</span>}
                   </div>
                 </article>

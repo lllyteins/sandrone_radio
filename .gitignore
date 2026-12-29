@@ -1,4 +1,22 @@
 node_modules/
 dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
 .DS_Store
 *.local
+.env
+.env.*
+# Never commit local NAS runtime state, databases, audio masters, or personal music libraries
+runtime/
+state/
+work/
+broadcast/
+exchange/
+music/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
