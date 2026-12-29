@@ -245,7 +245,7 @@ def test_deepseek_fault_injection_retry_degrade_and_single_line_rewrite(tmp_path
 
     # 6. Valid ZIP succeeds
     ok_zip = _build_valid_tts_zip(pack.request_json_path, work_dir / "ok.zip", work_dir, publishable=True)
-    imp = import_tts_zip(db_path, exchange_dir, state_dir, pack.job_id, ok_zip, require_publishable=True)
+    imp = import_tts_zip(db_path, exchange_dir, state_dir, pack.job_id, ok_zip, require_publishable=True, local_reviewer="owner")
     assert imp.imported_lines == pack.line_count
     assert imp.all_plan_lines_voiced is True
 

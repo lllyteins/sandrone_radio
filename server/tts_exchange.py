@@ -45,6 +45,132 @@ def _hash_model_settings(model_settings: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+def verify_take_local_approval(
+    conn,
+    state_dir: Path | None,
+    cache_key: str,
+    wav_rel_path: str | None = None,
+) -> tuple[bool, str]:
+    """
+    Authoritative local approval check for a voice take:
+    - Must have a matching tts_review_wavs -> tts_reviews record with non-empty approved_at.
+    - Its review run must NOT appear in tts_review_revocations.
+    - When state_dir & wav_rel_path are provided, the on-disk WAV SHA256 must match tts_review_wavs.wav_sha.
+    """
+    row = conn.execute(
+        """
+        SELECT w.wav_sha, w.run, r.approved_at, r.reviewer
+        FROM tts_review_wavs w
+        JOIN tts_reviews r ON r.run = w.run
+        WHERE w.cache_key = ?
+        """,
+        (cache_key,),
+    ).fetchone()
+    if not row or not row["approved_at"]:
+        return False, "missing_local_tts_review"
+
+    revoked = conn.execute(
+        "SELECT 1 FROM tts_review_revocations WHERE run = ? LIMIT 1",
+        (row["run"],),
+    ).fetchone()
+    if revoked:
+        return False, f"tts_review_revoked:{row['run']}"
+
+    if state_dir is not None and wav_rel_path:
+        wav_path = state_dir / wav_rel_path
+        if not wav_path.is_file():
+            return False, f"approved_wav_missing:{wav_rel_path}"
+        actual_sha = hashlib.sha256(wav_path.read_bytes()).hexdigest()
+        if actual_sha != row["wav_sha"]:
+            return False, f"approved_wav_sha_mismatch:{cache_key}"
+
+    return True, "ok"
+
+
+def approve_tts_takes_locally(
+    db_path: Path,
+    state_dir: Path,
+    run_id: str,
+    service_date: str,
+    revision: str,
+    cache_keys: list[str],
+    reviewer: str,
+    rights_id: str = "local-owner",
+) -> dict[str, Any]:
+    """
+    Explicit local owner approval for previously imported/candidate voice takes:
+    - Hashes on-disk WAVs, records tts_reviews + tts_review_wavs,
+      marks voice_takes publishable=1 & purpose='production', updates matching plan_lines,
+      and recomputes day_plans.status.
+    """
+    init_db(db_path)
+    if not reviewer or not reviewer.strip():
+        raise ValueError("reviewer is required for local TTS approval")
+    if not cache_keys:
+        raise ValueError("cache_keys cannot be empty")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    wav_hashes: list[tuple[str, str]] = []
+
+    with db_session(db_path) as conn:
+        for ck in cache_keys:
+            vt = conn.execute("SELECT * FROM voice_takes WHERE cache_key = ?", (ck,)).fetchone()
+            if not vt:
+                raise ValueError(f"voice_take {ck!r} not found")
+            wav_path = state_dir / vt["wav_rel_path"]
+            if not wav_path.is_file():
+                raise ValueError(f"WAV file missing for {ck!r}: {vt['wav_rel_path']}")
+            wsha = hashlib.sha256(wav_path.read_bytes()).hexdigest()
+            wav_hashes.append((ck, wsha))
+
+        review_sha = hashlib.sha256(
+            "|".join(f"{ck}:{wsha}" for ck, wsha in sorted(wav_hashes)).encode("utf-8")
+        ).hexdigest()
+
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO tts_reviews (
+                run, service_date, revision, review_sha, reviewer, approved_at, rights_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, service_date, revision, review_sha, reviewer.strip(), now_iso, rights_id),
+        )
+        for ck, wsha in wav_hashes:
+            conn.execute(
+                "INSERT OR REPLACE INTO tts_review_wavs (cache_key, wav_sha, run) VALUES (?, ?, ?)",
+                (ck, wsha, run_id),
+            )
+            conn.execute(
+                """
+                UPDATE voice_takes
+                SET publishable = 1, purpose = 'production', approved_at = ?, approved_by = ?
+                WHERE cache_key = ?
+                """,
+                (now_iso, reviewer.strip(), ck),
+            )
+            take_id = conn.execute(
+                "SELECT take_id FROM voice_takes WHERE cache_key = ?",
+                (ck,),
+            ).fetchone()["take_id"]
+            conn.execute(
+                """
+                UPDATE plan_lines
+                SET publishable = 1, status = 'voiced'
+                WHERE take_id = ?
+                """,
+                (take_id,),
+            )
+
+        all_voiced, new_status = _finalize_plan_voice_status(conn, service_date, revision, now_iso)
+
+    return {
+        "runId": run_id,
+        "approvedCount": len(wav_hashes),
+        "reviewSha": review_sha,
+        "allVoiced": all_voiced,
+        "planStatus": new_status,
+    }
+
+
 def _finalize_plan_voice_status(conn, service_date: str, revision: str, now_iso: str) -> tuple[bool, str]:
     """
     Recompute day_plans.status from actual plan_lines state:
@@ -197,7 +323,18 @@ def export_tts_packages(
                 ).fetchone()
             else:
                 cached = conn.execute(
-                    "SELECT * FROM voice_takes WHERE cache_key = ? AND publishable = 1 AND purpose = 'production'",
+                    """
+                    SELECT vt.* FROM voice_takes vt
+                    JOIN tts_review_wavs w ON w.cache_key = vt.cache_key
+                    JOIN tts_reviews r ON r.run = w.run
+                    WHERE vt.cache_key = ?
+                      AND vt.publishable = 1
+                      AND vt.purpose = 'production'
+                      AND r.approved_at IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM tts_review_revocations rev WHERE rev.run = r.run
+                      )
+                    """,
                     (cache_key,),
                 ).fetchone()
             if cached:
@@ -373,6 +510,8 @@ def import_tts_zip(
     job_id: str,
     zip_path: Path,
     require_publishable: bool = False,
+    local_reviewer: str | None = None,
+    rights_id: str = "local-owner",
 ) -> ImportSummary:
     """
     Validate and transactionally import a Colab TTS return ZIP against its NAS manifest:
@@ -419,15 +558,25 @@ def import_tts_zip(
         if not isinstance(raw_publishable, bool):
             raise ValueError("cues.json 'publishable' must be a strict boolean (true/false)")
 
-        # Local NAS manifest purpose is authoritative; a foreign ZIP can NEVER self-promote a preview pack to production!
+        # Local NAS manifest purpose + explicit local_reviewer are authoritative.
+        # A foreign ZIP can NEVER self-grant publishable=true without local owner approval!
         manifest_purpose = str(manifest.get("purpose") or "preview").strip().lower()
         if manifest_purpose not in ("preview", "production"):
             raise ValueError(f"Unsupported manifest purpose: {manifest_purpose!r}")
         if manifest_purpose != "production" and raw_publishable:
             raise ValueError("Foreign ZIP cannot self-grant publishable=true for a non-production manifest")
-        publishable = bool(raw_publishable and manifest_purpose == "production")
+
+        reviewer_clean = str(local_reviewer or "").strip()
+        publishable = bool(raw_publishable and manifest_purpose == "production" and reviewer_clean)
         if require_publishable and not publishable:
-            raise ValueError("ZIP is marked publishable=false and cannot be promoted to production")
+            if not raw_publishable:
+                raise ValueError("ZIP is marked publishable=false and cannot be promoted to production")
+            if not reviewer_clean:
+                raise ValueError(
+                    "Production TTS import requires explicit local_reviewer approval (or private_batch.py approve); "
+                    "foreign ZIP cannot self-approve"
+                )
+            raise ValueError("ZIP cannot be promoted to production")
 
         take_purpose = manifest_purpose
 
@@ -526,19 +675,39 @@ def import_tts_zip(
         item["wav_rel_path"] = rel_path
 
     with db_session(db_path) as conn:
+        review_run_id = f"import-{job_id}"
+        if publishable and reviewer_clean:
+            review_sha = hashlib.sha256(
+                "|".join(
+                    f"{it['cache_key']}:{hashlib.sha256(it['wav_bytes']).hexdigest()}"
+                    for it in sorted(validated_items, key=lambda x: x["cache_key"])
+                ).encode("utf-8")
+            ).hexdigest()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO tts_reviews (
+                    run, service_date, revision, review_sha, reviewer, approved_at, rights_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (review_run_id, service_date, revision, review_sha, reviewer_clean, now_iso, rights_id),
+            )
         for item in validated_items:
+            wav_sha = hashlib.sha256(item["wav_bytes"]).hexdigest()
             # Never overwrite an approved production take with a preview take
             conn.execute(
                 """
                 INSERT INTO voice_takes (
                     cache_key, take_id, script_hash, voice_version, model_settings_hash,
-                    wav_rel_path, duration_ms, peak_db, sample_rate, channels, publishable, purpose, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    wav_rel_path, duration_ms, peak_db, sample_rate, channels,
+                    publishable, purpose, approved_at, approved_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
                     duration_ms=excluded.duration_ms,
                     peak_db=excluded.peak_db,
                     publishable=CASE WHEN voice_takes.publishable = 1 THEN 1 ELSE excluded.publishable END,
-                    purpose=CASE WHEN voice_takes.publishable = 1 THEN voice_takes.purpose ELSE excluded.purpose END
+                    purpose=CASE WHEN voice_takes.publishable = 1 THEN voice_takes.purpose ELSE excluded.purpose END,
+                    approved_at=CASE WHEN voice_takes.publishable = 1 THEN voice_takes.approved_at ELSE excluded.approved_at END,
+                    approved_by=CASE WHEN voice_takes.publishable = 1 THEN voice_takes.approved_by ELSE excluded.approved_by END
                 """,
                 (
                     item["cache_key"],
@@ -552,9 +721,16 @@ def import_tts_zip(
                     EXPECTED_TTS_SAMPLE_RATE,
                     1 if publishable else 0,
                     take_purpose,
+                    now_iso if publishable else None,
+                    reviewer_clean if publishable else None,
                     now_iso,
                 ),
             )
+            if publishable and reviewer_clean:
+                conn.execute(
+                    "INSERT OR REPLACE INTO tts_review_wavs (cache_key, wav_sha, run) VALUES (?, ?, ?)",
+                    (item["cache_key"], wav_sha, review_run_id),
+                )
             # Do not downgrade an already approved (publishable=1) plan_line with a preview import
             cur = conn.execute(
                 """
@@ -633,18 +809,26 @@ def revoke_tts_review(
         revoked_lines = 0
         if cache_keys:
             q_ck = ",".join("?" for _ in cache_keys)
+            actual_tids = [
+                r["take_id"]
+                for r in conn.execute(
+                    f"SELECT take_id FROM voice_takes WHERE cache_key IN ({q_ck})",
+                    cache_keys,
+                ).fetchall()
+            ]
+            all_tids = list(dict.fromkeys(take_ids + actual_tids))
             revoked_takes = conn.execute(
                 f"UPDATE voice_takes SET publishable = 0, approved_at = NULL, approved_by = NULL WHERE cache_key IN ({q_ck})",
                 cache_keys,
             ).rowcount
-            q_tk = ",".join("?" for _ in take_ids)
+            q_tk = ",".join("?" for _ in all_tids)
             revoked_lines = conn.execute(
                 f"""
                 UPDATE plan_lines
                 SET publishable = 0, take_id = NULL, status = 'pending_voice'
                 WHERE take_id IN ({q_tk})
                 """,
-                take_ids,
+                all_tids,
             ).rowcount
 
         conn.execute(

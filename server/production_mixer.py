@@ -213,13 +213,15 @@ def preflight_production_plan(
                 else:
                     has_playable_content = True
 
-        # Verify spoken lines & voice takes
+        # Verify spoken lines & voice takes (unified with local tts_reviews approval & WAV SHA check)
+        from .tts_exchange import verify_take_local_approval
+
         lines = [
             dict(r)
             for r in conn.execute(
                 """
-                SELECT pl.*, vt.wav_rel_path, vt.publishable AS take_publishable,
-                       vt.script_hash AS take_script_hash
+                SELECT pl.*, vt.cache_key AS take_cache_key, vt.wav_rel_path,
+                       vt.publishable AS take_publishable, vt.script_hash AS take_script_hash
                 FROM plan_lines pl
                 LEFT JOIN voice_takes vt ON vt.take_id = pl.take_id
                 WHERE pl.service_date = ? AND pl.revision = ?
@@ -238,8 +240,10 @@ def preflight_production_plan(
             ev_lines = lines_by_ev.get(ev["event_id"], [])
             direction = json.loads(ev.get("direction_json") or "{}")
             if not ev_lines:
-                # Only allowed if explicitly marked music_only / degradedFallback
-                if not direction.get("degradedFallback") and direction.get("decision") != "music_only":
+                # Only allowed if explicitly marked music_only (and NOT validation-failed degradation)
+                if direction.get("validationFailed"):
+                    reasons.append(f"Spoken event {ev['event_id']} failed editorial validation")
+                elif not direction.get("degradedFallback") and direction.get("decision") != "music_only":
                     reasons.append(f"Spoken event {ev['event_id']} has no lines and is not explicit music_only")
                 continue
             has_playable_content = True
@@ -248,12 +252,18 @@ def preflight_production_plan(
                     reasons.append(f"Line {l['line_id']} missing voiced take (status={l['status']})")
                     continue
                 if l["publishable"] != 1 or l["take_publishable"] != 1:
-                    reasons.append(f"Line {l['line_id']} is marked publishable=0 (preview only)")
+                    reasons.append(f"Line {l['line_id']} is marked publishable=0 (preview/unapproved candidate)")
                 if l["take_script_hash"] != l["script_hash"]:
                     reasons.append(f"Line {l['line_id']} take script_hash mismatch")
                 wav_rel = l.get("wav_rel_path")
                 if not wav_rel or not (config.state_dir / wav_rel).is_file():
                     reasons.append(f"Line {l['line_id']} WAV missing on disk: {wav_rel}")
+                elif l.get("take_cache_key"):
+                    ok_rev, rev_reason = verify_take_local_approval(
+                        conn, config.state_dir, l["take_cache_key"], wav_rel
+                    )
+                    if not ok_rev:
+                        reasons.append(f"Line {l['line_id']} lacks valid local TTS approval ({rev_reason})")
 
         if not has_playable_content:
             reasons.append("DayPlan contains no playable music, voice, or verified B audio assets")
