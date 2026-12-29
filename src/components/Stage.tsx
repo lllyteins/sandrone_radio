@@ -11,6 +11,8 @@ interface StageProps {
   stageAudioVolume?: number;
   /** Debug-only override in /demo allowing audition of audioMode='muted' MP4 tracks */
   allowMutedAudition?: boolean;
+  /** Monotonic counter incremented by parent on user gestures to retry blocked video.play() */
+  resumeTrigger?: number;
 }
 
 function computeAllowVideo(): boolean {
@@ -28,23 +30,41 @@ function StageInner({
   stageAudioEnabled = false,
   stageAudioVolume = 0,
   allowMutedAudition = false,
+  resumeTrigger = 0,
 }: StageProps) {
   const variant = isPortrait ? STAGE_MEDIA_CONFIG.mobile : STAGE_MEDIA_CONFIG.desktop;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const activePosterUrlRef = useRef(variant.posterUrl);
   const activeVideoUrlRef = useRef(variant.videoUrl);
-  activePosterUrlRef.current = variant.posterUrl;
-  activeVideoUrlRef.current = variant.videoUrl;
+  const switchGenRef = useRef(0);
+  const pendingPhaseRef = useRef<{ phaseSec: number; capturedAtPerf: number; wasPlaying: boolean } | null>(null);
 
   const [videoReady, setVideoReady] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
+  const [videoResumeBlocked, setVideoResumeBlocked] = useState(false);
   const [allowVideo, setAllowVideo] = useState<boolean>(() => computeAllowVideo());
+
+  // Capture current video phase BEFORE orientation/source switch so new orientation resumes seamlessly
+  if (activeVideoUrlRef.current !== variant.videoUrl) {
+    const vid = videoRef.current;
+    if (vid && Number.isFinite(vid.currentTime) && vid.currentTime > 0) {
+      pendingPhaseRef.current = {
+        phaseSec: vid.currentTime,
+        capturedAtPerf: typeof performance !== 'undefined' ? performance.now() : 0,
+        wasPlaying: !vid.paused,
+      };
+    }
+    switchGenRef.current += 1;
+    activeVideoUrlRef.current = variant.videoUrl;
+  }
+  activePosterUrlRef.current = variant.posterUrl;
 
   useEffect(() => {
     setVideoReady(false);
     setPosterFailed(false);
     setVideoFailed(false);
+    setVideoResumeBlocked(false);
   }, [variant.posterUrl, variant.videoUrl]);
 
   useEffect(() => {
@@ -55,7 +75,6 @@ function StageInner({
     return () => mq.removeEventListener?.('change', onChange);
   }, []);
 
-  // Synchronize Bus-2 video muted/volume state without ever reloading the video element
   const canUnmuteVideo =
     stageAudioEnabled &&
     stageAudioVolume > 0 &&
@@ -63,35 +82,54 @@ function StageInner({
     !videoFailed &&
     (variant.audioMode !== 'muted' || allowMutedAudition);
 
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
+  const applyVideoAudioState = (video: HTMLVideoElement) => {
     const clampedVol = Math.max(0, Math.min(1, stageAudioVolume * variant.gain));
     video.muted = !canUnmuteVideo;
     video.volume = canUnmuteVideo ? clampedVol : 0;
-  }, [canUnmuteVideo, stageAudioVolume, variant.gain]);
+  };
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    if (!variant.videoUrl || !allowVideo || videoFailed) return;
+    applyVideoAudioState(video);
+  }, [canUnmuteVideo, stageAudioVolume, variant.gain, variant.videoUrl]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !variant.videoUrl || !allowVideo || videoFailed) return;
 
     const handleVisibility = () => {
       if (document.hidden) {
         video.pause();
       } else {
-        video.play().catch(() => {
-          // Autoplay blocked or interrupted; poster remains visible.
-        });
+        applyVideoAudioState(video);
+        video.play().then(
+          () => setVideoResumeBlocked(false),
+          () => setVideoResumeBlocked(true)
+        );
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [variant.videoUrl, allowVideo, videoFailed]);
+  }, [variant.videoUrl, allowVideo, videoFailed, canUnmuteVideo, stageAudioVolume, variant.gain]);
+
+  // Retry blocked video.play() on the next relevant user gesture (e.g. clicking radio play or room audio)
+  useEffect(() => {
+    if (resumeTrigger <= 0) return;
+    const video = videoRef.current;
+    if (!video || !variant.videoUrl || !allowVideo || videoFailed) return;
+    if (!videoResumeBlocked && !video.paused) return;
+    applyVideoAudioState(video);
+    video.play().then(
+      () => setVideoResumeBlocked(false),
+      () => setVideoResumeBlocked(true)
+    );
+  }, [resumeTrigger, variant.videoUrl, allowVideo, videoFailed, videoResumeBlocked, canUnmuteVideo, stageAudioVolume, variant.gain]);
 
   const hasPoster = Boolean(variant.posterUrl) && !posterFailed;
   const hasVideo = Boolean(variant.videoUrl) && allowVideo && !videoFailed;
+  const renderSwitchGen = switchGenRef.current;
 
   return (
     <div
@@ -466,7 +504,6 @@ function StageInner({
         />
       )}
 
-      {/* Optional Phase-2 Decorative Video layer (only rendered when URL is configured) */}
       {hasVideo && variant.videoUrl && (
         <video
           ref={videoRef}
@@ -474,25 +511,77 @@ function StageInner({
           src={variant.videoUrl}
           poster={variant.posterUrl ?? undefined}
           style={{ objectPosition: variant.objectPosition }}
-          muted
+          muted={!canUnmuteVideo}
           loop
           playsInline
           autoPlay
           preload="metadata"
-          onLoadedData={() => {
-            if (activeVideoUrlRef.current === variant.videoUrl) setVideoReady(true);
+          onLoadedMetadata={(e) => {
+            const vid = e.currentTarget;
+            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            applyVideoAudioState(vid);
+            const pending = pendingPhaseRef.current;
+            if (pending) {
+              const dur =
+                Number.isFinite(vid.duration) && vid.duration > 0
+                  ? vid.duration
+                  : variant.expectedVideoDurationSec;
+              const elapsedSec = pending.wasPlaying
+                ? Math.max(0, ((typeof performance !== 'undefined' ? performance.now() : 0) - pending.capturedAtPerf) / 1000)
+                : 0;
+              const targetPhase = dur > 0 ? (pending.phaseSec + elapsedSec) % dur : 0;
+              try {
+                vid.currentTime = targetPhase;
+              } catch {
+                pendingPhaseRef.current = null;
+                setVideoReady(true);
+              }
+            }
           }}
-          onCanPlay={() => {
-            if (activeVideoUrlRef.current === variant.videoUrl) setVideoReady(true);
+          onSeeked={(e) => {
+            const vid = e.currentTarget;
+            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            pendingPhaseRef.current = null;
+            applyVideoAudioState(vid);
+            setVideoReady(true);
           }}
-          onError={() => {
-            if (activeVideoUrlRef.current === variant.videoUrl) setVideoFailed(true);
+          onCanPlay={(e) => {
+            const vid = e.currentTarget;
+            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            if (!pendingPhaseRef.current) {
+              applyVideoAudioState(vid);
+              setVideoReady(true);
+            }
+          }}
+          onError={(e) => {
+            const vid = e.currentTarget;
+            if (vid !== videoRef.current || switchGenRef.current !== renderSwitchGen) return;
+            pendingPhaseRef.current = null;
+            setVideoFailed(true);
           }}
         />
       )}
 
       {/* Subtle shadowbox inner frame for miniature diorama feel */}
       <div className="stage-diorama-frame" aria-hidden="true" />
+
+      {videoResumeBlocked && !isPureView && (
+        <button
+          type="button"
+          className="stage-resume-btn"
+          onClick={() => {
+            const vid = videoRef.current;
+            if (!vid) return;
+            applyVideoAudioState(vid);
+            vid.play().then(
+              () => setVideoResumeBlocked(false),
+              () => setVideoResumeBlocked(true)
+            );
+          }}
+        >
+          恢复背景画面
+        </button>
+      )}
 
       {isPureView && (
         <div className="pure-view-hint" aria-live="polite">

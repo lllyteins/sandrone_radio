@@ -437,8 +437,12 @@ export function DemoRadioApp() {
     handleTogglePlay,
   ]);
 
-  const isBgInert = viewport.isMobile && mobileSheetState === 'full';
-  const isCompactAnyOpen = viewport.isMobile ? mobileSheetState !== 'closed' : compactOpen;
+  const effectiveMobileState: MobileSheetState =
+    viewport.isMobile && mobileSheetState === 'half' && viewport.isShortScreen
+      ? 'full'
+      : mobileSheetState;
+  const isBgInert = viewport.isMobile && effectiveMobileState === 'full' && viewMode !== 'pure';
+  const isCompactAnyOpen = viewport.isMobile ? effectiveMobileState !== 'closed' : compactOpen;
 
   return (
     <div

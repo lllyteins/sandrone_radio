@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from .config import RadioConfig
 from .db import connect_db, db_session, init_db
@@ -18,11 +18,27 @@ from .scheduler import SAMPLE_RATE_48K, compute_service_day_bounds
 
 
 class DiskSpaceError(RuntimeError):
-    """Raised when available disk space is below the configured safety watermark."""
+    """Raised when available disk space is below the required safety watermark."""
+
+
+class PreflightBlockedError(RuntimeError):
+    """Raised when a production render or publish fails read-only preflight verification."""
+
+    def __init__(self, reasons: list[str]):
+        self.reasons = reasons
+        super().__init__("Preflight blocked: " + "; ".join(reasons))
+
+
+def required_disk_mb_for_duration(duration_sec: float) -> int:
+    """
+    Compute required free disk space in MB based on estimated 160kbps AAC output (~20 KB/s)
+    plus staging, remuxing, and safety headroom (3.2x output, floor 512 MB; ~5.5 GB for 24h).
+    """
+    est_output_mb = (max(60.0, duration_sec) * 20_000) / (1024 * 1024)
+    return max(512, int(round(est_output_mb * 3.2)))
 
 
 def check_disk_watermark(target_dir: Path, min_free_mb: int = 512) -> int:
-    """Verify free disk space in MB; raises DiskSpaceError if below watermark."""
     target_dir.mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(target_dir)
     free_mb = usage.free // (1024 * 1024)
@@ -31,6 +47,171 @@ def check_disk_watermark(target_dir: Path, min_free_mb: int = 512) -> int:
             f"Insufficient disk space at {target_dir}: {free_mb} MB free < {min_free_mb} MB watermark"
         )
     return int(free_mb)
+
+
+def detect_unexpected_silences(
+    audio_path: Path,
+    noise_db: float = -55.0,
+    min_duration_sec: float = 0.8,
+) -> list[tuple[float, float]]:
+    """Run FFmpeg silencedetect to catch dead-air dropouts during QC."""
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-nostats",
+        "-i",
+        str(audio_path),
+        "-af",
+        f"silencedetect=noise={noise_db}dB:d={min_duration_sec}",
+        "-f",
+        "null",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    starts = [float(m) for m in re.findall(r"silence_start:\s*([0-9.]+)", res.stderr)]
+    ends = [float(m) for m in re.findall(r"silence_end:\s*([0-9.]+)", res.stderr)]
+    out: list[tuple[float, float]] = []
+    for idx, s in enumerate(starts):
+        e = ends[idx] if idx < len(ends) else s + min_duration_sec
+        out.append((round(s, 3), round(e, 3)))
+    return out
+
+
+@dataclass
+class PreflightResult:
+    ok: bool
+    service_date: str
+    revision: str
+    reasons: list[str] = field(default_factory=list)
+
+
+def preflight_production_plan(
+    config: RadioConfig,
+    service_date: str,
+    revision: str,
+    source_root: Path | None = None,
+    allow_short_test: bool = False,
+) -> PreflightResult:
+    """
+    Strictly READ-ONLY preflight gate before any production render:
+    - Never mutates day_plans.status.
+    - Requires day_plans.status == 'validated' (rejects draft, scripted, awaiting_voice, preview_voiced, failed).
+    - Requires contiguous events covering exact expected service day samples (unless allow_short_test=True for audition).
+    - Verifies every music track file exists & matches content_hash.
+    - Verifies every spoken event (L/P) that is NOT explicitly music_only has all lines voiced,
+      publishable=1 on both plan_lines and voice_takes, matching script_hash, and decodable WAV.
+    """
+    reasons: list[str] = []
+    music_root = source_root or config.music_dir
+    init_db(config.db_path)
+
+    conn = connect_db(config.db_path)
+    try:
+        plan = conn.execute(
+            "SELECT * FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, revision),
+        ).fetchone()
+        if not plan:
+            return PreflightResult(False, service_date, revision, [f"DayPlan {service_date}/{revision} not found"])
+
+        if plan["status"] != "validated":
+            reasons.append(
+                f"DayPlan status is '{plan['status']}', required 'validated' for production render"
+            )
+
+        events = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM plan_events WHERE service_date = ? AND revision = ? ORDER BY seq ASC",
+                (service_date, revision),
+            ).fetchall()
+        ]
+        if not events:
+            reasons.append("DayPlan has zero events")
+            return PreflightResult(False, service_date, revision, reasons)
+
+        # Contiguity & full-day duration verification
+        if not allow_short_test:
+            _, _, expected_samples = compute_service_day_bounds(service_date, plan["timezone"])
+            if events[0]["start_sample"] != 0:
+                reasons.append(f"First event starts at sample {events[0]['start_sample']} != 0")
+            if events[-1]["end_sample"] != expected_samples:
+                reasons.append(
+                    f"Plan total samples {events[-1]['end_sample']} != expected {expected_samples}"
+                )
+        for i in range(1, len(events)):
+            if events[i]["start_sample"] != events[i - 1]["end_sample"]:
+                reasons.append(
+                    f"Non-contiguous boundary between seq {events[i-1]['seq']} and {events[i]['seq']}"
+                )
+
+        # Verify every music track exists & matches content_hash
+        tracks = {
+            r["id"]: dict(r)
+            for r in conn.execute("SELECT id, rel_path, content_hash, playable FROM tracks").fetchall()
+        }
+        checked_track_hashes: dict[str, bool] = {}
+        for ev in events:
+            if ev["kind"] == "M":
+                tid = ev["track_id"]
+                tr = tracks.get(tid)
+                if not tr or not tr["playable"]:
+                    reasons.append(f"Event {ev['event_id']} references missing/unplayable track {tid}")
+                    continue
+                tpath = music_root / tr["rel_path"]
+                if not tpath.is_file():
+                    reasons.append(f"Track file missing on disk for {ev['event_id']}: {tr['rel_path']}")
+                    continue
+                if tid not in checked_track_hashes:
+                    actual_hash = sha256_file(tpath)
+                    checked_track_hashes[tid] = actual_hash == tr["content_hash"]
+                if not checked_track_hashes[tid]:
+                    reasons.append(f"Track content_hash mismatch for {tr['rel_path']}")
+
+        # Verify spoken lines & voice takes
+        lines = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT pl.*, vt.wav_rel_path, vt.publishable AS take_publishable,
+                       vt.script_hash AS take_script_hash
+                FROM plan_lines pl
+                LEFT JOIN voice_takes vt ON vt.take_id = pl.take_id
+                WHERE pl.service_date = ? AND pl.revision = ?
+                ORDER BY pl.event_id ASC, pl.seq ASC
+                """,
+                (service_date, revision),
+            ).fetchall()
+        ]
+        lines_by_ev: dict[str, list[dict[str, Any]]] = {}
+        for l in lines:
+            lines_by_ev.setdefault(l["event_id"], []).append(l)
+
+        for ev in events:
+            if ev["kind"] not in ("L", "P"):
+                continue
+            ev_lines = lines_by_ev.get(ev["event_id"], [])
+            direction = json.loads(ev.get("direction_json") or "{}")
+            if not ev_lines:
+                # Only allowed if explicitly marked music_only / degradedFallback
+                if not direction.get("degradedFallback") and direction.get("decision") != "music_only":
+                    reasons.append(f"Spoken event {ev['event_id']} has no lines and is not explicit music_only")
+                continue
+            for l in ev_lines:
+                if l["status"] != "voiced" or not l["take_id"]:
+                    reasons.append(f"Line {l['line_id']} missing voiced take (status={l['status']})")
+                    continue
+                if l["publishable"] != 1 or l["take_publishable"] != 1:
+                    reasons.append(f"Line {l['line_id']} is marked publishable=0 (preview only)")
+                if l["take_script_hash"] != l["script_hash"]:
+                    reasons.append(f"Line {l['line_id']} take script_hash mismatch")
+                wav_rel = l.get("wav_rel_path")
+                if not wav_rel or not (config.state_dir / wav_rel).is_file():
+                    reasons.append(f"Line {l['line_id']} WAV missing on disk: {wav_rel}")
+    finally:
+        conn.close()
+
+    return PreflightResult(ok=len(reasons) == 0, service_date=service_date, revision=revision, reasons=reasons)
 
 
 @dataclass
@@ -42,10 +223,11 @@ class RenderPlanResult:
     render_seconds: float
     loudness_lufs: float | None
     true_peak_dbtp: float | None
+    sample_rate: int
+    broadcast_tier: str
 
 
 def _decode_to_pcm_s16le_48k_stereo(path: Path, max_samples: int) -> bytes:
-    """Decode an audio file cleanly to raw 48kHz stereo signed 16-bit PCM bytes."""
     max_sec = max_samples / SAMPLE_RATE_48K
     cmd = [
         "ffmpeg",
@@ -78,31 +260,38 @@ def render_plan_streaming_m4a(
     config: RadioConfig,
     service_date: str,
     revision: str,
-    min_free_mb: int = 512,
+    min_free_mb: int | None = None,
     max_events_limit: int | None = None,
     source_root: Path | None = None,
     broadcast_tier: str = "production",
 ) -> RenderPlanResult:
     """
-    Stream-render a scheduled day_plan directly into a single continuous 48kHz stereo PCM pipe ->
-    single-pass AAC-LC 48k stereo 160kbps M4A (+faststart, loudnorm -16 LUFS / TP <= -1.2 dBTP).
-    - Stages on the SAME filesystem as broadcast_dir and refuses overwriting existing immutable revisions.
-    - Reads real selected track files from source_root (default config.music_dir, read-only) and validated WAVs.
-    """
-    check_disk_watermark(config.work_dir, min_free_mb=min_free_mb)
-    check_disk_watermark(config.broadcast_dir, min_free_mb=min_free_mb)
-    init_db(config.db_path)
+    Stream-render a scheduled day_plan into continuous 48kHz stereo PCM -> single-pass
+    AAC-LC 48kHz stereo 160kbps M4A (+faststart, loudnorm + explicit aresample=48000).
 
-    target_parent = config.broadcast_dir / service_date
-    target_parent.mkdir(parents=True, exist_ok=True)
-    target_dir = target_parent / revision
-    if target_dir.exists():
-        raise FileExistsError(
-            f"Immutable revision already exists at {target_dir}; allocate a new revision ID instead of overwriting"
+    Strict safety gates:
+    - Production renders (broadcast_tier == 'production') MUST pass read-only preflight_production_plan()
+      AND CANNOT use max_events_limit! Any truncated/audition render MUST use broadcast_tier='audition',
+      which outputs strictly to work/audition/ and NEVER occupies broadcast/{day}/{revision}.
+    - On failure, restores previous day_plans.status so no stuck 'rendering' state is left behind.
+    """
+    is_audition = broadcast_tier != "production" or max_events_limit is not None
+    if broadcast_tier == "production" and max_events_limit is not None:
+        raise PreflightBlockedError(
+            ["max_events_limit is forbidden for production renders; use broadcast_tier='audition'"]
         )
+
+    init_db(config.db_path)
+    if not is_audition:
+        pf = preflight_production_plan(
+            config, service_date, revision, source_root=source_root, allow_short_test=False
+        )
+        if not pf.ok:
+            raise PreflightBlockedError(pf.reasons)
 
     music_root = source_root or config.music_dir
     t0 = time.monotonic()
+
     with db_session(config.db_path) as conn:
         plan = conn.execute(
             "SELECT * FROM day_plans WHERE service_date = ? AND revision = ?",
@@ -110,6 +299,7 @@ def render_plan_streaming_m4a(
         ).fetchone()
         if not plan:
             raise ValueError(f"DayPlan {service_date}/{revision} not found")
+        prev_status = plan["status"]
 
         events = [
             dict(r)
@@ -139,10 +329,32 @@ def render_plan_streaming_m4a(
             d = dict(lr)
             lines_by_event.setdefault(d["event_id"], []).append(d)
 
-        conn.execute(
-            "UPDATE day_plans SET status = 'rendering', updated_at = ? WHERE service_date = ? AND revision = ?",
-            (datetime.now(timezone.utc).isoformat(), service_date, revision),
-        )
+    total_est_sec = sum(max(0, int(e["end_sample"]) - int(e["start_sample"])) for e in events) / SAMPLE_RATE_48K
+    needed_mb = min_free_mb if min_free_mb is not None else required_disk_mb_for_duration(total_est_sec)
+    check_disk_watermark(config.work_dir, min_free_mb=needed_mb)
+
+    if is_audition:
+        target_parent = config.work_dir / "audition" / service_date
+        target_parent.mkdir(parents=True, exist_ok=True)
+        target_dir = target_parent / revision
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+    else:
+        check_disk_watermark(config.broadcast_dir, min_free_mb=needed_mb)
+        target_parent = config.broadcast_dir / service_date
+        target_parent.mkdir(parents=True, exist_ok=True)
+        target_dir = target_parent / revision
+        if target_dir.exists():
+            raise FileExistsError(
+                f"Immutable revision already exists at {target_dir}; allocate a new revision ID"
+            )
+
+    if not is_audition:
+        with db_session(config.db_path) as conn:
+            conn.execute(
+                "UPDATE day_plans SET status = 'rendering', updated_at = ? WHERE service_date = ? AND revision = ?",
+                (datetime.now(timezone.utc).isoformat(), service_date, revision),
+            )
 
     staging_dir = target_parent / f".staging-{revision}"
     if staging_dir.exists():
@@ -150,7 +362,7 @@ def render_plan_streaming_m4a(
     staging_dir.mkdir(parents=True, exist_ok=True)
     m4a_staging = staging_dir / "day.m4a"
 
-    # Spawn single-pass FFmpeg AAC-LC 160k +faststart encoder reading continuous 48k stereo s16le PCM
+    # Explicit aresample=48000 AFTER loudnorm prevents loudnorm's 96kHz/192kHz upsampling!
     encode_cmd = [
         "ffmpeg",
         "-y",
@@ -166,7 +378,11 @@ def render_plan_streaming_m4a(
         "-i",
         "pipe:0",
         "-af",
-        "loudnorm=I=-16:TP=-1.2:LRA=11",
+        "loudnorm=I=-16:TP=-1.2:LRA=11,aresample=48000",
+        "-ar",
+        str(SAMPLE_RATE_48K),
+        "-ac",
+        "2",
         "-c:a",
         "aac",
         "-b:a",
@@ -198,13 +414,11 @@ def render_plan_streaming_m4a(
             if ev["kind"] == "M" and ev["track_id"] in tracks_by_id:
                 tr = tracks_by_id[ev["track_id"]]
                 track_file = music_root / tr["rel_path"]
-                if track_file.is_file():
-                    pcm = _decode_to_pcm_s16le_48k_stereo(track_file, ev_samples)
-                else:
-                    pcm = bytes(ev_samples * 4)
+                if not track_file.is_file():
+                    raise FileNotFoundError(f"Missing track file during render: {track_file}")
+                pcm = _decode_to_pcm_s16le_48k_stereo(track_file, ev_samples)
                 proc.stdin.write(pcm)
             else:
-                # Spoken / stinger event: write voiced clips sequentially or clean silence
                 ev_lines = lines_by_event.get(ev["event_id"], [])
                 written_samples = 0
                 for line in ev_lines:
@@ -212,7 +426,10 @@ def render_plan_streaming_m4a(
                     wav_path = (config.state_dir / wav_rel) if wav_rel else None
                     if wav_path and wav_path.is_file():
                         line_dur_ms = int(line.get("duration_ms") or 1200)
-                        line_samples = min(ev_samples - written_samples, (line_dur_ms * SAMPLE_RATE_48K) // 1000)
+                        line_samples = min(
+                            ev_samples - written_samples,
+                            (line_dur_ms * SAMPLE_RATE_48K) // 1000,
+                        )
                         if line_samples > 0:
                             c_start_ms = ((cursor_samples + written_samples) * 1000) // SAMPLE_RATE_48K
                             c_end_ms = ((cursor_samples + written_samples + line_samples) * 1000) // SAMPLE_RATE_48K
@@ -230,7 +447,6 @@ def render_plan_streaming_m4a(
                             written_samples += line_samples
                 rem = ev_samples - written_samples
                 if rem > 0:
-                    # Stream remaining silence in 1-second chunks (zero large allocations)
                     one_sec_zero = bytes(SAMPLE_RATE_48K * 4)
                     while rem >= SAMPLE_RATE_48K:
                         proc.stdin.write(one_sec_zero)
@@ -268,16 +484,27 @@ def render_plan_streaming_m4a(
             proc.kill()
         except Exception:
             pass
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        if not is_audition:
+            # Never leave a dead 'rendering' state on failure!
+            with db_session(config.db_path) as conn:
+                conn.execute(
+                    "UPDATE day_plans SET status = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+                    (prev_status, datetime.now(timezone.utc).isoformat(), service_date, revision),
+                )
         raise
 
     probed = probe_audio(m4a_staging)
     actual_dur_ms = int(round(float(probed["format"]["duration"]) * 1000))
+    audio_stream = next((s for s in probed.get("streams", []) if s.get("codec_type") == "audio"), {})
+    actual_sr = int(audio_stream.get("sample_rate") or 0)
     lufs, tp = measure_loudness(m4a_staging)
     m4a_hash = sha256_file(m4a_staging)
     etag = f'"{m4a_hash[:24]}"'
     render_sec = round(time.monotonic() - t0, 3)
 
     day_start_ms, _, _ = compute_service_day_bounds(service_date, config.timezone)
+    effective_tier = "audition" if is_audition else broadcast_tier
 
     (staging_dir / "cues.json").write_text(
         json.dumps(
@@ -293,11 +520,12 @@ def render_plan_streaming_m4a(
                 "channelId": config.channel_id,
                 "serviceDate": service_date,
                 "revision": revision,
-                "mode": "live",
-                "broadcastTier": broadcast_tier,
+                "mode": "audition" if is_audition else "live",
+                "broadcastTier": effective_tier,
                 "timezone": config.timezone,
                 "dayStartMs": day_start_ms,
                 "durationMs": actual_dur_ms,
+                "sampleRate": actual_sr,
                 "mediaFile": "day.m4a",
                 "etag": etag,
                 "renderMetrics": {
@@ -325,14 +553,14 @@ def render_plan_streaming_m4a(
         encoding="utf-8",
     )
 
-    # Atomic same-filesystem rename into immutable broadcast/{serviceDate}/{revision}/
     staging_dir.rename(target_dir)
 
-    with db_session(config.db_path) as conn:
-        conn.execute(
-            "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ?",
-            (datetime.now(timezone.utc).isoformat(), service_date, revision),
-        )
+    if not is_audition:
+        with db_session(config.db_path) as conn:
+            conn.execute(
+                "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ?",
+                (datetime.now(timezone.utc).isoformat(), service_date, revision),
+            )
 
     return RenderPlanResult(
         service_date=service_date,
@@ -342,21 +570,18 @@ def render_plan_streaming_m4a(
         render_seconds=render_sec,
         loudness_lufs=lufs,
         true_peak_dbtp=tp,
+        sample_rate=actual_sr,
+        broadcast_tier=effective_tier,
     )
 
 
-def publish_revision(
-    config: RadioConfig,
-    service_date: str,
-    revision: str,
-    mode: str = "live",
+def _verify_broadcast_artifact(
+    rev_dir: Path,
+    expected_service_date: str,
+    expected_revision: str,
+    strict_production_qc: bool = True,
 ) -> dict[str, Any]:
-    """
-    Verify checksums and transactionally switch published_days pointer to (service_date, revision),
-    archiving any prior revision in published_history for instant rollback.
-    """
-    init_db(config.db_path)
-    rev_dir = config.broadcast_dir / service_date / revision
+    """Verify all 3 files, all 3 checksums, 48kHz stereo sample rate, duration, and silence QC."""
     manifest_path = rev_dir / "manifest.json"
     cues_path = rev_dir / "cues.json"
     media_path = rev_dir / "day.m4a"
@@ -364,13 +589,73 @@ def publish_revision(
 
     for p in (manifest_path, cues_path, media_path, checksums_path):
         if not p.is_file():
-            raise ValueError(f"Cannot publish incomplete revision {service_date}/{revision}: missing {p.name}")
+            raise PreflightBlockedError([f"Missing required artifact file: {p.name}"])
 
     checksums = json.loads(checksums_path.read_text(encoding="utf-8"))
-    if sha256_file(media_path) != checksums.get("day.m4a"):
-        raise ValueError(f"Checksum mismatch for {media_path}")
+    for fname, p in (("day.m4a", media_path), ("manifest.json", manifest_path), ("cues.json", cues_path)):
+        if sha256_file(p) != checksums.get(fname):
+            raise PreflightBlockedError([f"Checksum mismatch for {fname}"])
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("serviceDate") != expected_service_date or manifest.get("revision") != expected_revision:
+        raise PreflightBlockedError(["Manifest serviceDate/revision mismatch"])
+
+    if strict_production_qc and manifest.get("broadcastTier") in ("audition", "demo_synth"):
+        raise PreflightBlockedError(
+            [f"Cannot publish non-production broadcastTier '{manifest.get('broadcastTier')}' as live"]
+        )
+
+    probed = probe_audio(media_path)
+    stream = next((s for s in probed.get("streams", []) if s.get("codec_type") == "audio"), None)
+    if not stream:
+        raise PreflightBlockedError(["Media file contains no audio stream"])
+    sr = int(stream.get("sample_rate") or 0)
+    ch = int(stream.get("channels") or 0)
+    if sr != SAMPLE_RATE_48K:
+        raise PreflightBlockedError([f"Expected 48000Hz audio, got {sr}Hz"])
+    if ch != 2:
+        raise PreflightBlockedError([f"Expected 2-channel stereo audio, got {ch} channels"])
+
+    if strict_production_qc:
+        silences = detect_unexpected_silences(media_path, noise_db=-55.0, min_duration_sec=2.5)
+        if silences:
+            raise PreflightBlockedError([f"Unexpected prolonged silence detected in production master: {silences[:3]}"])
+
+    return manifest
+
+
+def publish_revision(
+    config: RadioConfig,
+    service_date: str,
+    revision: str,
+    mode: str = "live",
+    strict_production_qc: bool = True,
+) -> dict[str, Any]:
+    """
+    Independently verify ready status, all 3 checksums, 48kHz stereo format, silence QC,
+    and transactionally switch published_days pointer (preserving prior revision in published_history).
+    On failure, existing published_days pointer is NEVER modified.
+    """
+    init_db(config.db_path)
+    rev_dir = config.broadcast_dir / service_date / revision
+
+    if strict_production_qc and mode == "live":
+        conn = connect_db(config.db_path)
+        try:
+            plan = conn.execute(
+                "SELECT status FROM day_plans WHERE service_date = ? AND revision = ?",
+                (service_date, revision),
+            ).fetchone()
+            if not plan or plan["status"] != "ready":
+                raise PreflightBlockedError(
+                    [f"Cannot publish {service_date}/{revision}: day_plan status is '{plan['status'] if plan else 'missing'}' (expected 'ready')"]
+                )
+        finally:
+            conn.close()
+
+    manifest = _verify_broadcast_artifact(
+        rev_dir, service_date, revision, strict_production_qc=strict_production_qc
+    )
     now_iso = datetime.now(timezone.utc).isoformat()
 
     with db_session(config.db_path) as conn:
@@ -438,6 +723,31 @@ def publish_revision(
             (now_iso, service_date, revision),
         )
 
+        # Distinguish actual aired play_history from future published schedule placeholders:
+        # Never mark unplayed future slots as already played; scheduler.py projects published plan_events separately.
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        conn.execute("DELETE FROM play_history WHERE service_date = ? AND played_at_ms > ?", (service_date, now_ms))
+        ev_rows = conn.execute(
+            """
+            SELECT pe.track_id, pe.start_sample, t.recording_key, t.work_key, t.artist
+            FROM plan_events pe
+            JOIN tracks t ON t.id = pe.track_id
+            WHERE pe.service_date = ? AND pe.revision = ? AND pe.kind = 'M'
+            """,
+            (service_date, revision),
+        ).fetchall()
+        day_start_ms = int(manifest["dayStartMs"])
+        for er in ev_rows:
+            played_at = day_start_ms + (int(er["start_sample"]) * 1000) // SAMPLE_RATE_48K
+            if played_at <= now_ms:
+                conn.execute(
+                    """
+                    INSERT INTO play_history (track_id, recording_key, work_key, artist, service_date, played_at_ms)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (er["track_id"], er["recording_key"], er["work_key"], er["artist"], service_date, played_at),
+                )
+
     return {
         "serviceDate": service_date,
         "revision": revision,
@@ -447,7 +757,7 @@ def publish_revision(
 
 
 def rollback_service_date(config: RadioConfig, service_date: str) -> dict[str, Any]:
-    """Atomically roll back published_days for service_date to the most recent prior revision in published_history."""
+    """Atomically roll back published_days after verifying full checksums & files of prior revision."""
     init_db(config.db_path)
     with db_session(config.db_path) as conn:
         prev = conn.execute(
@@ -461,9 +771,8 @@ def rollback_service_date(config: RadioConfig, service_date: str) -> dict[str, A
         if not prev:
             raise ValueError(f"No prior revision available to roll back for {service_date}")
 
-        media_path = config.broadcast_dir / prev["media_rel_path"]
-        if not media_path.is_file():
-            raise ValueError(f"Prior revision media missing on disk: {prev['media_rel_path']}")
+        rev_dir = config.broadcast_dir / service_date / prev["revision"]
+        _verify_broadcast_artifact(rev_dir, service_date, prev["revision"], strict_production_qc=False)
 
         conn.execute(
             """
@@ -495,7 +804,7 @@ def rollback_service_date(config: RadioConfig, service_date: str) -> dict[str, A
 
 
 def build_and_publish_evergreen(config: RadioConfig, revision: str = "r001-evergreen") -> dict[str, Any]:
-    """Build and publish an undated emergency evergreen broadcast (mode='evergreen')."""
+    """Explicitly build and publish an undated emergency evergreen broadcast."""
     res = build_demo_90s_broadcast(
         config,
         service_date="evergreen",
@@ -514,33 +823,49 @@ def build_and_publish_evergreen(config: RadioConfig, revision: str = "r001-everg
 def cleanup_old_revisions(
     config: RadioConfig,
     protected_refs: set[tuple[str, str]] | None = None,
-) -> list[str]:
+    dry_run: bool = True,
+) -> dict[str, Any]:
     """
-    Remove unreferenced broadcast revisions while strictly protecting:
+    Safe retention cleanup (dry_run=True by default!).
+    Strictly protects:
     - All currently published revisions in published_days
+    - All rollback history revisions in published_history
+    - All 'ready' / 'rendering' revisions in day_plans
+    - All '.staging-*' directories
     - Evergreen emergency revisions
-    - Any revision in protected_refs (e.g. active replay listeners)
+    - Explicit protected_refs (e.g. active replay leases)
     """
     protected = set(protected_refs or set())
     conn = connect_db(config.db_path)
     try:
         for row in conn.execute("SELECT service_date, revision FROM published_days").fetchall():
             protected.add((row["service_date"], row["revision"]))
+        for row in conn.execute("SELECT service_date, revision FROM published_history").fetchall():
+            protected.add((row["service_date"], row["revision"]))
+        for row in conn.execute(
+            "SELECT service_date, revision FROM day_plans WHERE status IN ('ready', 'rendering', 'published')"
+        ).fetchall():
+            protected.add((row["service_date"], row["revision"]))
     finally:
         conn.close()
 
+    candidates: list[str] = []
     removed: list[str] = []
     if not config.broadcast_dir.exists():
-        return removed
+        return {"dryRun": dry_run, "candidates": candidates, "removed": removed}
 
     for day_dir in sorted(config.broadcast_dir.iterdir()):
         if not day_dir.is_dir() or day_dir.name == "evergreen":
             continue
         for rev_dir in sorted(day_dir.iterdir()):
-            if not rev_dir.is_dir():
+            if not rev_dir.is_dir() or rev_dir.name.startswith(".staging-"):
                 continue
             if (day_dir.name, rev_dir.name) in protected:
                 continue
-            shutil.rmtree(rev_dir)
-            removed.append(f"{day_dir.name}/{rev_dir.name}")
-    return removed
+            rel = f"{day_dir.name}/{rev_dir.name}"
+            candidates.append(rel)
+            if not dry_run:
+                shutil.rmtree(rev_dir)
+                removed.append(rel)
+
+    return {"dryRun": dry_run, "candidates": candidates, "removed": removed}

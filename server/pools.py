@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import csv
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .db import db_session, init_db
+from .db import connect_db, db_session, init_db
 
 VALID_DAYPARTS = {
     "dawn",
@@ -30,6 +30,7 @@ class PoolImportPreview:
     unmatched_paths: list[str]
     applied: bool
     rows: list[dict[str, Any]]
+    row_errors: list[str] = field(default_factory=list)
 
 
 def ensure_pool(
@@ -89,20 +90,24 @@ def import_pool_metadata(
     preview_only: bool = True,
 ) -> PoolImportPreview:
     """
-    Import or preview track pool metadata from CSV/JSON.
-    Enforces safe vocal protection: if is_vocal is True or intro_safe_ms is unspecified,
-    intro_safe_ms defaults to 0 so speech never talks over vocals.
+    Import or dry-run preview track pool metadata from CSV/JSON.
+    - When preview_only=True: STRICTLY READ-ONLY (never creates or modifies pools or members!).
+    - When preview_only=False: creates pool via INSERT OR IGNORE only if absent, preserving
+      existing name, description, and is_emergency flag!
+    - Rejects any row whose non-empty allowed_dayparts contains invalid/misspelled dayparts
+      instead of silently widening it to [] (all-day)!
     """
-    init_db(db_path)
-    ensure_pool(db_path, pool_id, name=pool_id)
+    # Parse and validate file BEFORE touching DB
     raw_rows = load_metadata_rows(source_path)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    init_db(db_path)
 
     matched_rows: list[dict[str, Any]] = []
     unmatched: list[str] = []
+    row_errors: list[str] = []
 
-    with db_session(db_path) as conn:
-        for row in raw_rows:
+    conn = connect_db(db_path)
+    try:
+        for row_idx, row in enumerate(raw_rows, start=1):
             rel_path = str(row.get("rel_path") or row.get("relPath") or "").strip()
             track_id = str(row.get("track_id") or row.get("trackId") or "").strip()
 
@@ -116,17 +121,22 @@ def import_pool_metadata(
                 unmatched.append(rel_path or track_id or "<empty>")
                 continue
 
+            # Strict daypart validation: NEVER silently drop misspelled dayparts into []!
+            raw_dayparts = _parse_list(row.get("allowed_dayparts", row.get("allowedDayparts")))
+            invalid_dp = [d for d in raw_dayparts if d not in VALID_DAYPARTS]
+            if invalid_dp:
+                row_errors.append(
+                    f"row {row_idx} ({track['rel_path']}): invalid allowed_dayparts {invalid_dp}"
+                )
+                continue
+
             is_vocal = _parse_bool(row.get("is_vocal", row.get("isVocal", False)))
             raw_intro = row.get("intro_safe_ms", row.get("introSafeMs"))
-            # Safety rule: never talk over vocals unless explicitly non-vocal with measured intro
             if is_vocal or raw_intro in (None, ""):
                 intro_safe_ms = 0
             else:
                 intro_safe_ms = max(0, int(float(raw_intro)))
 
-            allowed_dayparts = [
-                d for d in _parse_list(row.get("allowed_dayparts", row.get("allowedDayparts"))) if d in VALID_DAYPARTS
-            ]
             holiday_tags = _parse_list(row.get("holiday_tags", row.get("holidayTags")))
             weight = max(0.1, float(row.get("weight", 1.0) or 1.0))
             banned = _parse_bool(row.get("banned", False))
@@ -137,84 +147,117 @@ def import_pool_metadata(
             bpm = float(bpm_raw) if bpm_raw not in (None, "") else None
             source_work = str(row.get("source_work") or row.get("sourceWork") or "").strip()
 
-            normalized = {
-                "pool_id": pool_id,
-                "track_id": track["id"],
-                "rel_path": track["rel_path"],
-                "weight": weight,
-                "banned": banned,
-                "favorite": favorite,
-                "allowed_dayparts": allowed_dayparts,
-                "holiday_tags": holiday_tags,
-                "mood": mood,
-                "is_vocal": is_vocal,
-                "energy": energy,
-                "bpm": bpm,
-                "source_work": source_work,
-                "intro_safe_ms": intro_safe_ms,
-            }
-            matched_rows.append(normalized)
+            matched_rows.append(
+                {
+                    "pool_id": pool_id,
+                    "track_id": track["id"],
+                    "rel_path": track["rel_path"],
+                    "weight": weight,
+                    "banned": banned,
+                    "favorite": favorite,
+                    "allowed_dayparts": raw_dayparts,
+                    "holiday_tags": holiday_tags,
+                    "mood": mood,
+                    "is_vocal": is_vocal,
+                    "energy": energy,
+                    "bpm": bpm,
+                    "source_work": source_work,
+                    "intro_safe_ms": intro_safe_ms,
+                }
+            )
+    finally:
+        conn.close()
 
-            if not preview_only:
-                conn.execute(
-                    """
-                    INSERT INTO pool_members (
-                        pool_id, track_id, weight, banned, favorite, allowed_dayparts_json,
-                        holiday_tags_json, mood, is_vocal, energy, bpm, source_work,
-                        intro_safe_ms, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(pool_id, track_id) DO UPDATE SET
-                        weight=excluded.weight,
-                        banned=excluded.banned,
-                        favorite=excluded.favorite,
-                        allowed_dayparts_json=excluded.allowed_dayparts_json,
-                        holiday_tags_json=excluded.holiday_tags_json,
-                        mood=excluded.mood,
-                        is_vocal=excluded.is_vocal,
-                        energy=excluded.energy,
-                        bpm=excluded.bpm,
-                        source_work=excluded.source_work,
-                        intro_safe_ms=excluded.intro_safe_ms,
-                        updated_at=excluded.updated_at
-                    """,
-                    (
-                        pool_id,
-                        track["id"],
-                        weight,
-                        1 if banned else 0,
-                        1 if favorite else 0,
-                        json.dumps(allowed_dayparts, ensure_ascii=False),
-                        json.dumps(holiday_tags, ensure_ascii=False),
-                        mood,
-                        1 if is_vocal else 0,
-                        energy,
-                        bpm,
-                        source_work,
-                        intro_safe_ms,
-                        now_iso,
-                    ),
-                )
-                conn.execute(
-                    "UPDATE tracks SET intro_safe_ms = ?, updated_at = ? WHERE id = ?",
-                    (intro_safe_ms, now_iso, track["id"]),
-                )
+    if preview_only or not matched_rows:
+        return PoolImportPreview(
+            pool_id=pool_id,
+            matched=len(matched_rows),
+            unmatched_paths=unmatched,
+            applied=False,
+            rows=matched_rows,
+            row_errors=row_errors,
+        )
+
+    if row_errors:
+        raise ValueError("Pool metadata import aborted due to invalid rows: " + "; ".join(row_errors))
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with db_session(db_path) as wconn:
+        # Create pool ONLY if it does not exist; NEVER overwrite existing name/description/is_emergency!
+        wconn.execute(
+            """
+            INSERT OR IGNORE INTO pools (id, name, description, is_active, is_emergency, created_at)
+            VALUES (?, ?, '', 1, 0, ?)
+            """,
+            (pool_id, pool_id, now_iso),
+        )
+        for item in matched_rows:
+            wconn.execute(
+                """
+                INSERT INTO pool_members (
+                    pool_id, track_id, weight, banned, favorite, allowed_dayparts_json,
+                    holiday_tags_json, mood, is_vocal, energy, bpm, source_work,
+                    intro_safe_ms, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pool_id, track_id) DO UPDATE SET
+                    weight=excluded.weight,
+                    banned=excluded.banned,
+                    favorite=excluded.favorite,
+                    allowed_dayparts_json=excluded.allowed_dayparts_json,
+                    holiday_tags_json=excluded.holiday_tags_json,
+                    mood=excluded.mood,
+                    is_vocal=excluded.is_vocal,
+                    energy=excluded.energy,
+                    bpm=excluded.bpm,
+                    source_work=excluded.source_work,
+                    intro_safe_ms=excluded.intro_safe_ms,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    pool_id,
+                    item["track_id"],
+                    item["weight"],
+                    1 if item["banned"] else 0,
+                    1 if item["favorite"] else 0,
+                    json.dumps(item["allowed_dayparts"], ensure_ascii=False),
+                    json.dumps(item["holiday_tags"], ensure_ascii=False),
+                    item["mood"],
+                    1 if item["is_vocal"] else 0,
+                    item["energy"],
+                    item["bpm"],
+                    item["source_work"],
+                    item["intro_safe_ms"],
+                    now_iso,
+                ),
+            )
+            wconn.execute(
+                "UPDATE tracks SET intro_safe_ms = ?, updated_at = ? WHERE id = ?",
+                (item["intro_safe_ms"], now_iso, item["track_id"]),
+            )
 
     return PoolImportPreview(
         pool_id=pool_id,
         matched=len(matched_rows),
         unmatched_paths=unmatched,
-        applied=not preview_only,
+        applied=True,
         rows=matched_rows,
+        row_errors=row_errors,
     )
 
 
 def add_all_playable_tracks_to_pool(db_path: Path, pool_id: str, is_emergency: bool = False) -> int:
-    """Convenience helper to populate a pool with all currently playable tracks."""
+    """Explicit helper to populate an auto-all pool with all currently playable tracks."""
     init_db(db_path)
-    ensure_pool(db_path, pool_id, name=pool_id, is_emergency=is_emergency)
     now_iso = datetime.now(timezone.utc).isoformat()
     count = 0
     with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO pools (id, name, description, is_active, is_emergency, created_at)
+            VALUES (?, ?, '', 1, ?, ?)
+            """,
+            (pool_id, pool_id, 1 if is_emergency else 0, now_iso),
+        )
         rows = conn.execute("SELECT id, intro_safe_ms FROM tracks WHERE playable = 1").fetchall()
         for r in rows:
             conn.execute(

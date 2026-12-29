@@ -197,6 +197,32 @@ def generate_day_plan(
             last_work_ms[wk] = max(last_work_ms.get(wk, -10**15), ts)
             last_artist_ms[art] = max(last_artist_ms.get(art, -10**15), ts)
 
+        # Also project previous PUBLISHED service day's scheduled music events (including unplayed evening tail!)
+        # Unpublished drafts are NEVER projected.
+        prev_date = (datetime.strptime(service_date, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        prev_pub = conn.execute(
+            "SELECT revision, day_start_ms FROM published_days WHERE service_date = ?",
+            (prev_date,),
+        ).fetchone()
+        if prev_pub:
+            prev_day_start_ms = int(prev_pub["day_start_ms"])
+            prev_ev_rows = conn.execute(
+                """
+                SELECT pe.start_sample, t.recording_key, t.work_key, t.artist
+                FROM plan_events pe
+                JOIN tracks t ON t.id = pe.track_id
+                WHERE pe.service_date = ? AND pe.revision = ? AND pe.kind = 'M'
+                """,
+                (prev_date, prev_pub["revision"]),
+            ).fetchall()
+            for pev in prev_ev_rows:
+                ts = prev_day_start_ms + (int(pev["start_sample"]) * 1000) // SAMPLE_RATE_48K
+                if day_start_ms - RECORDING_COOLDOWN_MS <= ts < day_start_ms:
+                    rk, wk, art = pev["recording_key"], pev["work_key"], pev["artist"]
+                    last_rec_ms[rk] = max(last_rec_ms.get(rk, -10**15), ts)
+                    last_work_ms[wk] = max(last_work_ms.get(wk, -10**15), ts)
+                    last_artist_ms[art] = max(last_artist_ms.get(art, -10**15), ts)
+
         # Freeze full candidate snapshot (order, dayparts, intro_safe_ms, vocal flags)
         snapshot_sig = "|".join(
             f"{c['id']}:{c['content_hash']}:{c['weight']}:{c['effective_intro_safe_ms']}:{','.join(c['allowed_dayparts'])}"

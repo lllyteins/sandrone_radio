@@ -530,6 +530,21 @@ def generate_scripts_for_day_plan(
             # STRICT: read safeIntroMs from frozen next_m.overlap_intro_ms, NEVER from tracks table!
             frozen_safe_intro_ms = int(next_m["overlap_intro_ms"]) if next_m else 0
 
+            # Bind verifiedMusicDetails strictly to matching neighbor track title/artist (never broadcast Bach to every track!)
+            track_tokens = {
+                str(tok).lower()
+                for t in (prev_t, next_t)
+                if t
+                for tok in (t.get("title", ""), t.get("artist", ""))
+                if tok and len(str(tok).strip()) >= 2
+            }
+            matched_music_details = [
+                f["content"]
+                for f in facts
+                if f["category"] == "music"
+                and any(tok in f["content"].lower() for tok in track_tokens)
+            ]
+
             slot_specs.append(
                 {
                     "slotId": ev["event_id"],
@@ -560,7 +575,7 @@ def generate_scripts_for_day_plan(
                         if next_t
                         else None
                     ),
-                    "verifiedMusicDetails": [f["content"] for f in facts if f["category"] == "music"],
+                    "verifiedMusicDetails": matched_music_details,
                     "safeIntroMs": frozen_safe_intro_ms,
                     "allowedFactIds": allowed_fact_ids,
                     "maxHan": int(budget.get("maxHan", 110)),

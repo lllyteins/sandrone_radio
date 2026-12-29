@@ -64,31 +64,28 @@ export function PanelShell({
   const sheetRef = useRef<HTMLElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
 
-  // Move focus into full-screen mobile dialog when opened
+  const effectiveMobileState: MobileSheetState =
+    isMobile && mobileSheetState === 'half' && isShortScreen ? 'full' : mobileSheetState;
+
+  // Move focus into full-screen mobile dialog whenever effectiveMobileState becomes 'full' (direct OR passive shrink!)
   useEffect(() => {
-    if (isMobile && mobileSheetState === 'full') {
+    if (isMobile && effectiveMobileState === 'full' && viewMode !== 'pure') {
       requestAnimationFrame(() => {
         sheetRef.current?.focus();
       });
     }
-  }, [isMobile, mobileSheetState]);
+  }, [isMobile, effectiveMobileState, viewMode]);
 
-  if (viewMode === 'pure') {
-    return null;
-  }
-
-  // Desktop >= 1200x700: independent upper & lower panels kept mounted to preserve all UI state
+  // Desktop >= 1200x700: NEVER unmount on pure/focus view switch — hide with CSS + inert so all state persists!
   if (isDesktopDual) {
-    if (viewMode === 'focus') {
-      return null;
-    }
-
-    const anyOpen = desktopScheduleOpen || desktopIndexOpen;
+    const panelsAllowed = viewMode === 'standard';
+    const showSchedule = panelsAllowed && desktopScheduleOpen;
+    const showIndex = panelsAllowed && desktopIndexOpen;
+    const anyOpen = showSchedule || showIndex;
 
     return (
       <>
-        {/* Persistent slim edge tabs for any collapsed desktop panel */}
-        {(!desktopScheduleOpen || !desktopIndexOpen) && (
+        {panelsAllowed && (!desktopScheduleOpen || !desktopIndexOpen) && (
           <div className="desktop-edge-tabs" aria-label="右侧面板快捷入口">
             {!desktopScheduleOpen && (
               <button
@@ -117,12 +114,14 @@ export function PanelShell({
           className={`desktop-right-rail ${!anyOpen ? 'is-all-collapsed' : ''}`}
           aria-label="节目单与特别节目双窗"
           aria-hidden={!anyOpen}
+          inert={!anyOpen || undefined}
         >
           <div
             className={`desktop-right-rail__upper ${
-              !desktopScheduleOpen ? 'is-panel-hidden' : !desktopIndexOpen ? 'is-panel-solo' : ''
+              !showSchedule ? 'is-panel-hidden' : !showIndex ? 'is-panel-solo' : ''
             }`}
-            aria-hidden={!desktopScheduleOpen}
+            aria-hidden={!showSchedule}
+            inert={!showSchedule || undefined}
           >
             <Schedule
               dataset={dataset}
@@ -133,14 +132,16 @@ export function PanelShell({
               isLiveRadio={isLiveRadio}
               isBehindLive={isBehindLive}
               onReturnToLive={onReturnToLive}
+              isVisible={showSchedule}
             />
           </div>
 
           <div
             className={`desktop-right-rail__lower ${
-              !desktopIndexOpen ? 'is-panel-hidden' : !desktopScheduleOpen ? 'is-panel-solo' : ''
+              !showIndex ? 'is-panel-hidden' : !showSchedule ? 'is-panel-solo' : ''
             }`}
-            aria-hidden={!desktopIndexOpen}
+            aria-hidden={!showIndex}
+            inert={!showIndex || undefined}
           >
             <ProgrammeIndex
               currentMode={currentMode}
@@ -156,11 +157,9 @@ export function PanelShell({
     );
   }
 
-  // Tablet / Mobile compact drawer: kept mounted while hidden so search/tab/scroll state persists
-  const isSheetVisible = isMobile ? mobileSheetState !== 'closed' : compactOpen;
-  const effectiveMobileState: MobileSheetState =
-    isMobile && mobileSheetState === 'half' && isShortScreen ? 'full' : mobileSheetState;
-  const isMobileFullDialog = isMobile && effectiveMobileState === 'full';
+  // Tablet / Mobile compact drawer: kept mounted even in pure view so search/tab/scroll state persists
+  const isSheetVisible = viewMode !== 'pure' && (isMobile ? effectiveMobileState !== 'closed' : compactOpen);
+  const isMobileFullDialog = isSheetVisible && isMobile && effectiveMobileState === 'full';
 
   const handleDragPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isMobile) return;
@@ -197,6 +196,7 @@ export function PanelShell({
       tabIndex={isMobileFullDialog ? -1 : undefined}
       aria-label="节目单抽屉"
       aria-hidden={!isSheetVisible}
+      inert={!isSheetVisible || undefined}
       className={`compact-sheet ${
         !isSheetVisible
           ? 'is-panel-hidden'
@@ -298,6 +298,7 @@ export function PanelShell({
             isLiveRadio={isLiveRadio}
             isBehindLive={isBehindLive}
             onReturnToLive={onReturnToLive}
+            isVisible={isSheetVisible && compactTab === 'schedule'}
           />
         </div>
         <div

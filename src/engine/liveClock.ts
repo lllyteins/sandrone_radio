@@ -11,6 +11,7 @@ export interface LiveNowResponse {
   current: LivePublicEvent | null;
   next: LivePublicEvent | null;
   windowCursor: number;
+  quietWindowsMs?: Array<{ startMs: number; endMs: number }>;
 }
 
 export interface LivePublicEvent {

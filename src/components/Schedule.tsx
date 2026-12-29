@@ -13,6 +13,8 @@ interface ScheduleProps {
   /** Optional button to jump back to live station clock when listening in replay */
   onReturnToLive?: () => void;
   isBehindLive?: boolean;
+  /** Whether the schedule container is currently visible (used to re-locate on drawer reopen) */
+  isVisible?: boolean;
 }
 
 const KIND_LABELS: Record<ProgrammeEvent['kind'], string> = {
@@ -46,11 +48,13 @@ export function Schedule({
   isLiveRadio = false,
   onReturnToLive,
   isBehindLive = false,
+  isVisible = true,
 }: ScheduleProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Map<string, HTMLElement>>(new Map());
   const isProgrammaticScrollRef = useRef(false);
   const scrollAnimFrameRef = useRef<number | null>(null);
+  const wasVisibleRef = useRef(isVisible);
 
   const [autoFollow, setAutoFollow] = useState(true);
   const [expandedPastIds, setExpandedPastIds] = useState<Record<string, boolean>>({});
@@ -78,7 +82,7 @@ export function Schedule({
     (smooth: boolean) => {
       const container = listRef.current;
       const currentId = snapshot.currentEvent?.id;
-      if (!container || !currentId) return;
+      if (!container || !currentId || container.clientHeight === 0) return;
       const node = itemRefs.current.get(currentId);
       if (!node) return;
 
@@ -99,7 +103,6 @@ export function Schedule({
         container.scrollTop = targetTop;
       }
 
-      // Clear programmatic flag once settled; user gestures cancel it immediately
       if (scrollAnimFrameRef.current !== null) {
         cancelAnimationFrame(scrollAnimFrameRef.current);
       }
@@ -113,11 +116,24 @@ export function Schedule({
     [snapshot.currentEvent?.id]
   );
 
-  // Auto-follow current event when enabled
+  // Auto-follow current event when visible and enabled
   useEffect(() => {
-    if (!autoFollow || !snapshot.currentEvent) return;
+    if (!isVisible || !autoFollow || !snapshot.currentEvent) return;
     scrollToCurrent(true);
-  }, [autoFollow, snapshot.currentEvent?.id, scrollToCurrent]);
+  }, [isVisible, autoFollow, snapshot.currentEvent?.id, scrollToCurrent]);
+
+  // Re-locate once layout settles when drawer/tab transitions from hidden -> visible (autoFollow ON only)
+  useEffect(() => {
+    const becameVisible = isVisible && !wasVisibleRef.current;
+    wasVisibleRef.current = isVisible;
+    if (becameVisible && autoFollow && snapshot.currentEvent) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          scrollToCurrent(false);
+        });
+      });
+    }
+  }, [isVisible, autoFollow, snapshot.currentEvent, scrollToCurrent]);
 
   // Pause auto-follow when user selects text inside the schedule list
   useEffect(() => {
