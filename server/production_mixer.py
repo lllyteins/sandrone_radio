@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -219,6 +220,7 @@ def preflight_production_plan(
     revision: str,
     source_root: Path | None = None,
     allow_short_test: bool = False,
+    allow_rendering_recovery: bool = False,
 ) -> PreflightResult:
     """
     Strictly READ-ONLY preflight gate before any production render:
@@ -243,7 +245,8 @@ def preflight_production_plan(
         if not plan:
             return PreflightResult(False, service_date, revision, [f"DayPlan {service_date}/{revision} not found"])
 
-        if plan["status"] != "validated":
+        allowed_statuses = ("validated", "rendering") if allow_rendering_recovery else ("validated",)
+        if plan["status"] not in allowed_statuses:
             reasons.append(
                 f"DayPlan status is '{plan['status']}', required 'validated' for production render"
             )
@@ -435,6 +438,9 @@ def render_plan_streaming_m4a(
     max_events_limit: int | None = None,
     source_root: Path | None = None,
     broadcast_tier: str = "production",
+    lease_job: Any | None = None,
+    run_id: str | None = None,
+    allow_short_test: bool = False,
 ) -> RenderPlanResult:
     """
     Stream-render a scheduled day_plan into continuous 48kHz stereo PCM -> single-pass
@@ -444,7 +450,9 @@ def render_plan_streaming_m4a(
     - Production renders (broadcast_tier == 'production') MUST pass read-only preflight_production_plan()
       AND CANNOT use max_events_limit! Any truncated/audition render MUST use broadcast_tier='audition',
       which outputs strictly to work/audition/ and NEVER occupies broadcast/{day}/{revision}.
-    - On failure, restores previous day_plans.status so no stuck 'rendering' state is left behind.
+    - Full-stage recovery across Popen, encoding, probing, manifest writing, rename, and DB commit.
+    - When lease_job is supplied, verifies owner + lease_epoch before entering rendering, before
+      atomic rename, and before rolling back status on failure.
     """
     is_audition = broadcast_tier != "production" or max_events_limit is not None
     if broadcast_tier == "production" and max_events_limit is not None:
@@ -455,7 +463,12 @@ def render_plan_streaming_m4a(
     init_db(config.db_path)
     if not is_audition:
         pf = preflight_production_plan(
-            config, service_date, revision, source_root=source_root, allow_short_test=False
+            config,
+            service_date,
+            revision,
+            source_root=source_root,
+            allow_short_test=allow_short_test,
+            allow_rendering_recovery=True,
         )
         if not pf.ok:
             raise PreflightBlockedError(pf.reasons)
@@ -516,86 +529,134 @@ def render_plan_streaming_m4a(
         target_parent.mkdir(parents=True, exist_ok=True)
         target_dir = target_parent / revision
         if target_dir.exists():
-            raise FileExistsError(
-                f"Immutable revision already exists at {target_dir}; allocate a new revision ID"
-            )
+            if prev_status == "rendering":
+                try:
+                    mf = _verify_broadcast_artifact(
+                        target_dir,
+                        expected_service_date=service_date,
+                        expected_revision=revision,
+                        strict_production_qc=False,
+                        tz_name=config.timezone,
+                    )
+                    if lease_job is not None:
+                        from .jobs import verify_job_lease
+                        verify_job_lease(config.db_path, lease_job)
+                    with db_session(config.db_path) as conn:
+                        conn.execute(
+                            "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ? AND status = 'rendering'",
+                            (datetime.now(timezone.utc).isoformat(), service_date, revision),
+                        )
+                    rm = mf.get("renderMetrics") or {}
+                    return RenderPlanResult(
+                        service_date=service_date,
+                        revision=revision,
+                        media_path=target_dir / "day.m4a",
+                        duration_ms=int(mf["durationMs"]),
+                        render_seconds=float(rm.get("renderSeconds") or 0.0),
+                        loudness_lufs=rm.get("loudnessLufs"),
+                        true_peak_dbtp=rm.get("truePeakDbtp"),
+                        sample_rate=int(mf.get("sampleRate") or SAMPLE_RATE_48K),
+                        broadcast_tier=str(mf.get("broadcastTier") or broadcast_tier),
+                    )
+                except PreflightBlockedError:
+                    with db_session(config.db_path) as conn:
+                        is_pub = conn.execute(
+                            "SELECT 1 FROM published_days WHERE service_date = ? AND revision = ?",
+                            (service_date, revision),
+                        ).fetchone()
+                    if is_pub:
+                        raise FileExistsError(
+                            f"Immutable published revision already exists at {target_dir}"
+                        )
+                    shutil.rmtree(target_dir)
+            else:
+                raise FileExistsError(
+                    f"Immutable revision already exists at {target_dir}; allocate a new revision ID"
+                )
+
+    eff_run_id = run_id or (f"e{lease_job.lease_epoch}-{lease_job.job_id[-6:]}" if lease_job is not None else uuid.uuid4().hex[:8])
+    staging_dir = target_parent / f".staging-{revision}-{eff_run_id}"
+    m4a_staging = staging_dir / "day.m4a"
+    rollback_status = "validated" if prev_status == "rendering" else prev_status
 
     if not is_audition:
+        if lease_job is not None:
+            from .jobs import verify_job_lease
+            verify_job_lease(config.db_path, lease_job)
         with db_session(config.db_path) as conn:
             conn.execute(
-                "UPDATE day_plans SET status = 'rendering', updated_at = ? WHERE service_date = ? AND revision = ?",
+                "UPDATE day_plans SET status = 'rendering', updated_at = ? WHERE service_date = ? AND revision = ? AND status IN ('validated', 'rendering')",
                 (datetime.now(timezone.utc).isoformat(), service_date, revision),
             )
 
-    staging_dir = target_parent / f".staging-{revision}"
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir)
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    m4a_staging = staging_dir / "day.m4a"
-
-    # Explicit aresample=48000 AFTER loudnorm prevents loudnorm's 96kHz/192kHz upsampling!
-    encode_cmd = [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "s16le",
-        "-ar",
-        str(SAMPLE_RATE_48K),
-        "-ac",
-        "2",
-        "-i",
-        "pipe:0",
-        "-af",
-        "loudnorm=I=-16:TP=-1.2:LRA=11,aresample=48000",
-        "-ar",
-        str(SAMPLE_RATE_48K),
-        "-ac",
-        "2",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-        "-movflags",
-        "+faststart",
-        str(m4a_staging),
-    ]
-    proc = subprocess.Popen(
-        encode_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdin is not None
-
-    cues_out: list[dict[str, Any]] = []
-    manifest_events: list[dict[str, Any]] = []
-    mix_decisions: list[dict[str, Any]] = []
-    cursor_samples = 0
-
-    # Filter out empty music_only L/P events so they NEVER emit dead silence holes!
-    active_events: list[dict[str, Any]] = []
-    for ev in events:
-        if ev["kind"] in ("L", "P"):
-            ev_lines = lines_by_event.get(ev["event_id"], [])
-            if not ev_lines:
-                mix_decisions.append(
-                    {
-                        "eventId": ev["event_id"],
-                        "kind": ev["kind"],
-                        "action": "omitted_music_only_no_silence_hole",
-                    }
-                )
-                continue
-        active_events.append(ev)
-
-    pending_overlap_voice_pcm: bytes = b""
-    pending_overlap_samples = 0
-    line_gap_samples = int(0.320 * SAMPLE_RATE_48K)
-
+    proc: subprocess.Popen[bytes] | None = None
     try:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+
+        # Explicit aresample=48000 AFTER loudnorm prevents loudnorm's 96kHz/192kHz upsampling!
+        encode_cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            str(SAMPLE_RATE_48K),
+            "-ac",
+            "2",
+            "-i",
+            "pipe:0",
+            "-af",
+            "loudnorm=I=-16:TP=-1.2:LRA=11,aresample=48000",
+            "-ar",
+            str(SAMPLE_RATE_48K),
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "+faststart",
+            str(m4a_staging),
+        ]
+        proc = subprocess.Popen(
+            encode_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+
+        cues_out: list[dict[str, Any]] = []
+        manifest_events: list[dict[str, Any]] = []
+        mix_decisions: list[dict[str, Any]] = []
+        cursor_samples = 0
+
+        # Filter out empty music_only L/P events so they NEVER emit dead silence holes!
+        active_events: list[dict[str, Any]] = []
+        for ev in events:
+            if ev["kind"] in ("L", "P"):
+                ev_lines = lines_by_event.get(ev["event_id"], [])
+                if not ev_lines:
+                    mix_decisions.append(
+                        {
+                            "eventId": ev["event_id"],
+                            "kind": ev["kind"],
+                            "action": "omitted_music_only_no_silence_hole",
+                        }
+                    )
+                    continue
+            active_events.append(ev)
+
+        pending_overlap_voice_pcm: bytes = b""
+        pending_overlap_samples = 0
+        line_gap_samples = int(0.320 * SAMPLE_RATE_48K)
+
         for idx, ev in enumerate(active_events):
             ev_samples = int(ev["end_sample"]) - int(ev["start_sample"])
             if ev_samples <= 0:
@@ -827,90 +888,106 @@ def render_plan_streaming_m4a(
         proc.stdin.close()
         stderr_out = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""
         rc = proc.wait()
+        proc = None
         if rc != 0:
             raise RuntimeError(f"FFmpeg streaming encode failed (rc={rc}): {stderr_out}")
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        probed = probe_audio(m4a_staging)
+        actual_dur_ms = int(round(float(probed["format"]["duration"]) * 1000))
+        audio_stream = next((s for s in probed.get("streams", []) if s.get("codec_type") == "audio"), {})
+        actual_sr = int(audio_stream.get("sample_rate") or 0)
+        lufs, tp = measure_loudness(m4a_staging)
+        m4a_hash = sha256_file(m4a_staging)
+        etag = f'"{m4a_hash[:24]}"'
+        render_sec = round(time.monotonic() - t0, 3)
+
+        day_start_ms, _, _ = compute_service_day_bounds(service_date, config.timezone)
+        effective_tier = "audition" if is_audition else broadcast_tier
+
+        (staging_dir / "cues.json").write_text(
+            json.dumps(
+                {"serviceDate": service_date, "revision": revision, "durationMs": actual_dur_ms, "cues": cues_out},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (staging_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "channelId": config.channel_id,
+                    "serviceDate": service_date,
+                    "revision": revision,
+                    "mode": "audition" if is_audition else "live",
+                    "broadcastTier": effective_tier,
+                    "timezone": config.timezone,
+                    "dayStartMs": day_start_ms,
+                    "durationMs": actual_dur_ms,
+                    "sampleRate": actual_sr,
+                    "mediaFile": "day.m4a",
+                    "etag": etag,
+                    "renderMetrics": {
+                        "renderSeconds": render_sec,
+                        "loudnessLufs": lufs,
+                        "truePeakDbtp": tp,
+                    },
+                    "events": manifest_events,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (staging_dir / "checksums.json").write_text(
+            json.dumps(
+                {
+                    "day.m4a": m4a_hash,
+                    "manifest.json": sha256_file(staging_dir / "manifest.json"),
+                    "cues.json": sha256_file(staging_dir / "cues.json"),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        # Verify lease owner + epoch immediately BEFORE atomic directory rename & DB commit!
+        if lease_job is not None:
+            from .jobs import verify_job_lease
+            verify_job_lease(config.db_path, lease_job)
+
+        staging_dir.rename(target_dir)
+
         if not is_audition:
-            # Never leave a dead 'rendering' state on failure!
             with db_session(config.db_path) as conn:
                 conn.execute(
-                    "UPDATE day_plans SET status = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
-                    (prev_status, datetime.now(timezone.utc).isoformat(), service_date, revision),
+                    "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ? AND status = 'rendering'",
+                    (datetime.now(timezone.utc).isoformat(), service_date, revision),
                 )
+    except Exception as exc:
+        from .jobs import LeaseLostError, verify_job_lease
+
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        if not is_audition and not isinstance(exc, LeaseLostError):
+            can_rollback = True
+            if lease_job is not None:
+                try:
+                    verify_job_lease(config.db_path, lease_job)
+                except LeaseLostError:
+                    can_rollback = False
+            if can_rollback:
+                with db_session(config.db_path) as conn:
+                    conn.execute(
+                        "UPDATE day_plans SET status = ?, updated_at = ? WHERE service_date = ? AND revision = ? AND status = 'rendering'",
+                        (rollback_status, datetime.now(timezone.utc).isoformat(), service_date, revision),
+                    )
         raise
-
-    probed = probe_audio(m4a_staging)
-    actual_dur_ms = int(round(float(probed["format"]["duration"]) * 1000))
-    audio_stream = next((s for s in probed.get("streams", []) if s.get("codec_type") == "audio"), {})
-    actual_sr = int(audio_stream.get("sample_rate") or 0)
-    lufs, tp = measure_loudness(m4a_staging)
-    m4a_hash = sha256_file(m4a_staging)
-    etag = f'"{m4a_hash[:24]}"'
-    render_sec = round(time.monotonic() - t0, 3)
-
-    day_start_ms, _, _ = compute_service_day_bounds(service_date, config.timezone)
-    effective_tier = "audition" if is_audition else broadcast_tier
-
-    (staging_dir / "cues.json").write_text(
-        json.dumps(
-            {"serviceDate": service_date, "revision": revision, "durationMs": actual_dur_ms, "cues": cues_out},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    (staging_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "channelId": config.channel_id,
-                "serviceDate": service_date,
-                "revision": revision,
-                "mode": "audition" if is_audition else "live",
-                "broadcastTier": effective_tier,
-                "timezone": config.timezone,
-                "dayStartMs": day_start_ms,
-                "durationMs": actual_dur_ms,
-                "sampleRate": actual_sr,
-                "mediaFile": "day.m4a",
-                "etag": etag,
-                "renderMetrics": {
-                    "renderSeconds": render_sec,
-                    "loudnessLufs": lufs,
-                    "truePeakDbtp": tp,
-                },
-                "events": manifest_events,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    (staging_dir / "checksums.json").write_text(
-        json.dumps(
-            {
-                "day.m4a": m4a_hash,
-                "manifest.json": sha256_file(staging_dir / "manifest.json"),
-                "cues.json": sha256_file(staging_dir / "cues.json"),
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-
-    staging_dir.rename(target_dir)
-
-    if not is_audition:
-        with db_session(config.db_path) as conn:
-            conn.execute(
-                "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ?",
-                (datetime.now(timezone.utc).isoformat(), service_date, revision),
-            )
 
     return RenderPlanResult(
         service_date=service_date,
@@ -1231,10 +1308,10 @@ def build_and_publish_evergreen(
             "refusing to substitute 90s demo broadcast (station remains offline)"
         )
 
-    verify_broadcast_integrity(
+    _verify_broadcast_artifact(
         src_dir,
-        service_date="evergreen",
-        revision=revision,
+        expected_service_date="evergreen",
+        expected_revision=revision,
         strict_production_qc=False,
         tz_name=config.timezone,
     )
