@@ -14,7 +14,7 @@ from .config import RadioConfig, load_config
 from .db import connect_db, init_db
 from .calendar_facts import seed_offline_calendar_facts
 from .deepseek_editor import generate_scripts_for_day_plan
-from .jobs import LeaseLostError, acquire_or_reuse_job, complete_job, fail_job, heartbeat_job
+from .jobs import LeaseLostError, LeaseRenewer, acquire_or_reuse_job, complete_job, fail_job, heartbeat_job
 from .pools import add_all_playable_tracks_to_pool
 from .production_mixer import (
     preflight_production_plan,
@@ -283,10 +283,16 @@ def worker_tick(
         else:
             actions.append("voice_check_ready")
 
-    # 20:00+ Render ONLY when persistent status == 'validated' (never re-render 'ready' or 'published'!)
-    if hour >= 20 and plan_status == "validated":
-        pf = preflight_production_plan(config, tomorrow, target_rev)
-        if pf.ok:
+    # 20:00+ Render when persistent status == 'validated' OR recovering an interrupted 'rendering' plan
+    if hour >= 20 and plan_status in ("validated", "rendering"):
+        # If recovering from 'rendering', allow render_plan_streaming_m4a to reconcile or re-render after lease check
+        pf_ok = True
+        pf_reason = ""
+        if plan_status == "validated":
+            pf = preflight_production_plan(config, tomorrow, target_rev)
+            pf_ok = pf.ok
+            pf_reason = pf.reasons[0] if pf.reasons else ""
+        if pf_ok:
             job = acquire_or_reuse_job(
                 config.db_path, tomorrow, target_rev, "render", f"{tomorrow}-{target_rev}",
                 lease_owner=owner, lease_seconds=1800,
@@ -294,7 +300,21 @@ def worker_tick(
             if not job.already_completed:
                 try:
                     _touch_heartbeat()
-                    res = render_plan_streaming_m4a(config, tomorrow, target_rev)
+                    with LeaseRenewer(
+                        config.db_path,
+                        job,
+                        lease_seconds=1800,
+                        interval_sec=30.0,
+                        on_heartbeat=_touch_heartbeat,
+                    ) as renewer:
+                        res = render_plan_streaming_m4a(
+                            config,
+                            tomorrow,
+                            target_rev,
+                            lease_job=job,
+                        )
+                        if renewer.lease_lost_error is not None:
+                            raise renewer.lease_lost_error
                     heartbeat_job(config.db_path, job, lease_seconds=1800)
                     _touch_heartbeat()
                     complete_job(config.db_path, job, {"durationMs": res.duration_ms})
@@ -308,7 +328,7 @@ def worker_tick(
                         pass
                     actions.append(f"render_failed:{exc}")
         else:
-            actions.append(f"render_blocked:{pf.reasons[0]}")
+            actions.append(f"render_blocked:{pf_reason}")
         plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 
     # 22:00+ Pre-publish driven strictly by persistent status == 'ready' (survives separate ticks & restarts!)

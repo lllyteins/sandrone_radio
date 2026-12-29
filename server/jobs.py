@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,76 @@ from .db import db_session, init_db
 
 class LeaseLostError(RuntimeError):
     """Raised when a worker attempts to heartbeat, complete, or fail a job whose lease was lost."""
+
+
+def verify_job_lease(db_path: Path, job: "JobRecord") -> None:
+    """Read-only fencing verification: raises LeaseLostError if owner or lease_epoch no longer matches."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT status, lease_owner, lease_epoch, lease_until
+            FROM jobs WHERE job_id = ?
+            """,
+            (job.job_id,),
+        ).fetchone()
+        if (
+            not row
+            or row["status"] != "running"
+            or row["lease_owner"] != job.lease_owner
+            or int(row["lease_epoch"] or 0) != int(job.lease_epoch)
+            or (row["lease_until"] is not None and str(row["lease_until"]) <= now_iso)
+        ):
+            raise LeaseLostError(
+                f"Lease lost for job {job.job_id} (owner={job.lease_owner}, epoch={job.lease_epoch})"
+            )
+
+
+class LeaseRenewer:
+    """Background daemon thread that periodically renews a job lease during long-running steps."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        job: "JobRecord",
+        lease_seconds: int = 1800,
+        interval_sec: float = 30.0,
+        on_heartbeat: Any | None = None,
+    ) -> None:
+        self.db_path = db_path
+        self.job = job
+        self.lease_seconds = lease_seconds
+        self.interval_sec = max(0.05, float(interval_sec))
+        self.on_heartbeat = on_heartbeat
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.lease_lost_error: LeaseLostError | None = None
+        self.renew_count = 0
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_sec):
+            try:
+                heartbeat_job(self.db_path, self.job, lease_seconds=self.lease_seconds)
+                self.renew_count += 1
+                if self.on_heartbeat:
+                    self.on_heartbeat()
+            except LeaseLostError as exc:
+                self.lease_lost_error = exc
+                self._stop.set()
+                break
+            except Exception:
+                # Transient SQLite contention: retry on next interval
+                continue
+
+    def __enter__(self) -> "LeaseRenewer":
+        self._thread = threading.Thread(target=self._run, name=f"lease-{self.job.job_id}", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
 
 
 @dataclass
