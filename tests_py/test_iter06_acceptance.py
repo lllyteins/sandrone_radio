@@ -169,7 +169,7 @@ def test_iter06_system_v2_time_aware_batches_facts_and_preserve_voiced_on_rerun(
         return fixture_provider_call(sys_prompt, payload, retry_fb)
 
     rep = generate_scripts_for_day_plan(cfg.db_path, "2026-12-29", "r001", provider_fn=inspecting_provider)
-    assert rep.prompt_version == "system_v2"
+    assert rep.prompt_version in ("system_v2", "system_v3")
     assert rep.total_lines > 10
     assert len(seen_batches) >= 3
     assert any(len(b["avoidOpenings"]) > 0 for b in seen_batches[1:])

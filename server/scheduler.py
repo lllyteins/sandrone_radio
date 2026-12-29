@@ -172,6 +172,7 @@ def generate_day_plan(
     speech_budget_sec: int = 2400,
     parent_revision: str | None = None,
     holiday_tag: str | None = None,
+    strict_capacity: bool = False,
 ) -> DayPlanResult:
     """
     Deterministically schedule a full local service day across 7 dayparts.
@@ -184,6 +185,16 @@ def generate_day_plan(
     """
     init_db(db_path)
     day_start_ms, _day_end_ms, target_samples = compute_service_day_bounds(service_date, tz_name)
+
+    if strict_capacity:
+        cap = analyze_pool_capacity(
+            db_path,
+            pool_id,
+            day_duration_sec=target_samples // SAMPLE_RATE_48K,
+            speech_budget_sec=speech_budget_sec,
+        )
+        if not cap["strictFeasible"]:
+            raise InsufficientPoolCapacityError(cap)
 
     with db_session(db_path) as conn:
         candidates = _load_pool_candidates(conn, pool_id)
@@ -638,3 +649,131 @@ def generate_day_plan(
         estimated_speech_sec=used_speech_sec,
         relaxations=relaxations,
     )
+
+
+class InsufficientPoolCapacityError(RuntimeError):
+    """Raised in strict_capacity mode when pool duration cannot sustain a full service day without excessive looping."""
+
+    def __init__(self, report: dict[str, Any]):
+        self.report = report
+        super().__init__(
+            f"Pool '{report['poolId']}' insufficient for strict 24h schedule: "
+            f"unique={report['uniquePlayableSec']}s, target={report['targetMusicSec']}s, "
+            f"shortfall={report['shortfallSec']}s, reasons={report['reasons']}"
+        )
+
+
+def analyze_pool_capacity(
+    db_path: Path,
+    pool_id: str,
+    day_duration_sec: int = 86400,
+    speech_budget_sec: int = 2400,
+) -> dict[str, Any]:
+    """
+    M2-01 Pool capacity dry-run based on real 48kHz decoded sample durations (NEVER track count alone).
+    Reports unique playable duration, minimum repeat cycles, repeat ratio, shortfall seconds,
+    per-daypart coverage across all 7 dayparts, and whether strict 24h scheduling is feasible.
+    """
+    init_db(db_path)
+    target_music_sec = max(0, day_duration_sec - speech_budget_sec)
+    with db_session(db_path) as conn:
+        candidates = _load_pool_candidates(conn, pool_id)
+
+    unique_by_rec: dict[str, dict[str, Any]] = {}
+    for c in candidates:
+        unique_by_rec.setdefault(c["recording_key"], c)
+    unique_tracks = list(unique_by_rec.values())
+
+    unique_playable_sec = sum(int(t["duration_samples_48k"]) for t in unique_tracks) / SAMPLE_RATE_48K
+    shortfall_sec = max(0.0, target_music_sec - unique_playable_sec)
+    min_repeat_cycles = (target_music_sec / unique_playable_sec) if unique_playable_sec > 0 else float("inf")
+    repeat_ratio = max(0.0, (target_music_sec - unique_playable_sec) / target_music_sec) if target_music_sec > 0 else 0.0
+
+    daypart_coverage: dict[str, dict[str, Any]] = {}
+    restricted_dayparts: list[str] = []
+    all_dayparts = ["dawn", "morning", "noon", "afternoon", "evening", "night", "late_night"]
+    for dp in all_dayparts:
+        dp_tracks = [t for t in unique_tracks if not t["allowed_dayparts"] or dp in t["allowed_dayparts"]]
+        dp_sec = sum(int(t["duration_samples_48k"]) for t in dp_tracks) / SAMPLE_RATE_48K
+        daypart_coverage[dp] = {"trackCount": len(dp_tracks), "totalSec": round(dp_sec, 1)}
+        if dp_sec < 3600:
+            restricted_dayparts.append(dp)
+
+    reasons: list[str] = []
+    if len(unique_tracks) == 0:
+        reasons.append("empty_pool_no_playable_tracks")
+    if shortfall_sec > 0:
+        reasons.append(f"shortfall_{int(round(shortfall_sec))}s_requires_{round(min_repeat_cycles, 2)}x_cycles")
+    if restricted_dayparts:
+        reasons.append(f"restricted_dayparts:{','.join(restricted_dayparts)}")
+
+    strict_feasible = len(unique_tracks) > 0 and shortfall_sec == 0 and not restricted_dayparts
+    avg_track_sec = (unique_playable_sec / len(unique_tracks)) if unique_tracks else 240.0
+    recommended_additional_tracks = int(round(shortfall_sec / max(60.0, avg_track_sec))) if shortfall_sec > 0 else 0
+
+    return {
+        "poolId": pool_id,
+        "uniquePlayableTracks": len(unique_tracks),
+        "uniquePlayableSec": round(unique_playable_sec, 1),
+        "targetMusicSec": target_music_sec,
+        "shortfallSec": round(shortfall_sec, 1),
+        "minRepeatCycles": round(min_repeat_cycles, 2) if unique_playable_sec > 0 else None,
+        "repeatRatio": round(repeat_ratio, 3),
+        "daypartCoverage": daypart_coverage,
+        "restrictedDayparts": restricted_dayparts,
+        "recommendedAdditionalSec": round(shortfall_sec, 1),
+        "recommendedAdditionalTracks": recommended_additional_tracks,
+        "strictFeasible": strict_feasible,
+        "reasons": reasons,
+    }
+
+
+def preview_r002_impact(
+    db_path: Path,
+    frozen_service_date: str,
+    new_recording_ids: list[str],
+    base_revision: str = "r001",
+) -> dict[str, Any]:
+    """
+    M2-03 D+1 vs D+2 cutoff preview:
+    When D+1/r001 is already frozen, new tracks default to D+2.
+    This read-only preview explains the default next effective date and estimates the exact
+    impact if the owner explicitly chooses to create D+1/r002 (never modifying r001).
+    """
+    init_db(db_path)
+    d_dt = datetime.strptime(frozen_service_date, "%Y-%m-%d").date()
+    default_effective_date = (d_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+    with db_session(db_path) as conn:
+        plan = conn.execute(
+            "SELECT * FROM day_plans WHERE service_date = ? AND revision = ?",
+            (frozen_service_date, base_revision),
+        ).fetchone()
+        if not plan:
+            return {
+                "frozenServiceDate": frozen_service_date,
+                "baseRevisionExists": False,
+                "defaultEffectiveDate": frozen_service_date,
+                "proposedRevision": base_revision,
+                "preservedBaseRevision": None,
+                "estimatedAffectedSpeechSlots": 0,
+                "estimatedLinesToRevoice": 0,
+            }
+        next_rev = allocate_next_revision(db_path, frozen_service_date)
+        speech_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM plan_events WHERE service_date = ? AND revision = ? AND kind IN ('L', 'P')",
+            (frozen_service_date, base_revision),
+        ).fetchone()["c"]
+        affected_slots = min(int(speech_count), max(1, len(new_recording_ids) * 2))
+        return {
+            "frozenServiceDate": frozen_service_date,
+            "baseRevisionExists": True,
+            "baseRevisionStatus": plan["status"],
+            "defaultEffectiveDate": default_effective_date,
+            "proposedRevision": next_rev,
+            "preservedBaseRevision": base_revision,
+            "newRecordingCount": len(new_recording_ids),
+            "estimatedAffectedSpeechSlots": affected_slots,
+            "estimatedLinesToRevoice": affected_slots * 2,
+            "note": "Default puts new tracks into next unfrozen service day; explicit r002 preserves r001 until full QC passes.",
+        }
+

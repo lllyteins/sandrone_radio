@@ -205,9 +205,168 @@ CREATE TABLE IF NOT EXISTS play_history (
     played_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+    scan_run_id TEXT PRIMARY KEY,
+    root_id TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    discovered_count INTEGER NOT NULL DEFAULT 0,
+    unique_recordings INTEGER NOT NULL DEFAULT 0,
+    new_recordings INTEGER NOT NULL DEFAULT 0,
+    duplicate_files INTEGER NOT NULL DEFAULT 0,
+    moved_files INTEGER NOT NULL DEFAULT 0,
+    replaced_files INTEGER NOT NULL DEFAULT 0,
+    corrupt_files INTEGER NOT NULL DEFAULT 0,
+    conflict_files INTEGER NOT NULL DEFAULT 0,
+    skipped_unstable INTEGER NOT NULL DEFAULT 0,
+    error_reason TEXT,
+    summary_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS library_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    scan_run_id TEXT NOT NULL,
+    root_id TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    unique_recordings INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recording_versions (
+    id TEXT PRIMARY KEY,
+    content_sha TEXT NOT NULL UNIQUE,
+    work_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album_artist TEXT NOT NULL DEFAULT '',
+    album TEXT NOT NULL DEFAULT '',
+    disc_text TEXT NOT NULL DEFAULT '',
+    track_number TEXT NOT NULL DEFAULT '',
+    composer TEXT NOT NULL DEFAULT '',
+    release_date TEXT NOT NULL DEFAULT '',
+    genre TEXT NOT NULL DEFAULT '',
+    isrc TEXT NOT NULL DEFAULT '',
+    version_tag TEXT NOT NULL DEFAULT '',
+    codec TEXT NOT NULL DEFAULT '',
+    sample_rate INTEGER NOT NULL DEFAULT 48000,
+    channels INTEGER NOT NULL DEFAULT 2,
+    bitrate INTEGER NOT NULL DEFAULT 0,
+    has_embedded_cover INTEGER NOT NULL DEFAULT 0,
+    duration_samples_48k INTEGER NOT NULL DEFAULT 0,
+    loudness_lufs REAL,
+    true_peak_dbtp REAL,
+    lra_lu REAL,
+    source_tags_json TEXT NOT NULL DEFAULT '{}',
+    lrc_credits_json TEXT NOT NULL DEFAULT '{}',
+    lrc_vocal_conflict INTEGER NOT NULL DEFAULT 0,
+    analysis_version TEXT NOT NULL DEFAULT 'v1',
+    local_availability TEXT NOT NULL DEFAULT 'available',
+    match_state TEXT NOT NULL DEFAULT 'unmatched',
+    owner_approval TEXT NOT NULL DEFAULT 'pending',
+    analysis_state TEXT NOT NULL DEFAULT 'ready',
+    playout_eligibility TEXT NOT NULL DEFAULT 'blocked',
+    intro_safe_ms INTEGER NOT NULL DEFAULT 0,
+    first_vocal_ms INTEGER,
+    first_vocal_confirmed INTEGER NOT NULL DEFAULT 0,
+    reason_codes_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS source_files (
+    id TEXT PRIMARY KEY,
+    root_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    file_sha TEXT,
+    availability TEXT NOT NULL DEFAULT 'available',
+    recording_version_id TEXT,
+    lrc_rel_path TEXT,
+    lrc_sha TEXT,
+    reason TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(root_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS external_matches (
+    id TEXT PRIMARY KEY,
+    recording_version_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'ncm',
+    external_song_id TEXT NOT NULL,
+    external_original_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    artists_json TEXT NOT NULL DEFAULT '[]',
+    album_id TEXT NOT NULL DEFAULT '',
+    album_title TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    visible INTEGER,
+    play_flag INTEGER,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    state TEXT NOT NULL DEFAULT 'needs_review',
+    reasons_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fact_records (
+    fact_id TEXT PRIMARY KEY,
+    scope_kind TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    field_name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    review_state TEXT NOT NULL DEFAULT 'approved',
+    valid_from TEXT NOT NULL DEFAULT '1970-01-01',
+    valid_to TEXT NOT NULL DEFAULT '2999-12-31',
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    conflict_note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS owner_overrides (
+    id TEXT PRIMARY KEY,
+    recording_version_id TEXT NOT NULL,
+    field_name TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_music_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service_date TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    speech_event_id TEXT NOT NULL,
+    music_event_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS line_fact_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    line_id TEXT NOT NULL,
+    fact_version_id TEXT NOT NULL,
+    target_music_event_id TEXT,
+    scope_kind TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_plan_events_day_rev ON plan_events(service_date, revision, seq);
 CREATE INDEX IF NOT EXISTS idx_plan_lines_day_rev ON plan_lines(service_date, revision, event_id, seq);
 CREATE INDEX IF NOT EXISTS idx_play_history_time ON play_history(played_at_ms);
+CREATE INDEX IF NOT EXISTS idx_source_files_rec ON source_files(recording_version_id);
+CREATE INDEX IF NOT EXISTS idx_fact_records_scope ON fact_records(scope_kind, scope_id);
+CREATE INDEX IF NOT EXISTS idx_event_music_links_speech ON event_music_links(speech_event_id);
+CREATE INDEX IF NOT EXISTS idx_event_music_links_music ON event_music_links(music_event_id);
+CREATE INDEX IF NOT EXISTS idx_line_fact_refs_line ON line_fact_refs(line_id);
 """
 
 
@@ -232,6 +391,11 @@ def init_db(db_path: Path) -> None:
     try:
         conn.executescript(SCHEMA_SQL)
         _ensure_column(conn, "plan_events", "budget_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "plan_events", "recording_version_id", "TEXT")
+        _ensure_column(conn, "day_plans", "library_snapshot_id", "TEXT")
+        _ensure_column(conn, "day_plans", "pool_snapshot_id", "TEXT")
+        _ensure_column(conn, "day_plans", "facts_version", "TEXT")
+        _ensure_column(conn, "day_plans", "policy_version", "TEXT NOT NULL DEFAULT 'v2'")
         _ensure_column(conn, "calendar_facts", "region", "TEXT NOT NULL DEFAULT 'global'")
         _ensure_column(conn, "calendar_facts", "fact_tier", "TEXT NOT NULL DEFAULT 'station_calendar'")
         _ensure_column(conn, "calendar_facts", "character_relations", "TEXT NOT NULL DEFAULT ''")
@@ -239,6 +403,9 @@ def init_db(db_path: Path) -> None:
         _ensure_column(conn, "voice_takes", "purpose", "TEXT NOT NULL DEFAULT 'preview'")
         _ensure_column(conn, "voice_takes", "approved_at", "TEXT")
         _ensure_column(conn, "voice_takes", "approved_by", "TEXT")
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')"
+        )
         conn.commit()
     finally:
         conn.close()

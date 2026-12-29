@@ -1,95 +1,61 @@
 # 第七频段 · Sandrone Radio（CH 0713）
 
-**至冬·炉边工坊** — 家庭局域网中文非官方同人电台（虚构短波 `SW 7.130 MHz`）。
+**至冬·炉边工坊** — 家庭私用中文非官方同人电台（虚构短波 `SW 7.130 MHz`）。
 
-- `/` 追随当前服务日（`Asia/Shanghai`）预编排主带，不是随点随播的音乐库；未发布可播日版时显示「电台暂未开播」（`offline`）属于正常安全保护。
-- `/demo` 为独立界面预演路由（90 秒《第四只茶杯》、一小时编排、曲库筛选与 Web Speech 调试），绝不伪装成正式直播。
-- `python -m server.cli build-audition-10m` 在 `work/audition/` 下产出 10 分钟 48 kHz 立体声交叠信号测试样带，不会使首页 `/` 自动开播。
+- **已拍板路线**：主人本地提供有权使用的音频文件，网易云仅作为可选的只读元信息补全来源。先确认可用曲库与容量，再按事实约束编排与写词。
+- `/` 追随当前服务日（`Asia/Shanghai`）预编排主带，不是点歌网站；未发布可播日版时显示「电台暂未开播」（`offline`）属于正常保护。
+- `/demo` 为独立界面预演路由（90 秒《第四只茶杯》、一小时编排、曲库筛选、Web Speech 调试与 30s 画面原声试听），绝不伪装成正式直播。
 - 浏览器背景 30s 视频是可独立静音的「房间」，不是节目主带，也不充当节目时钟。
 
 ---
 
-## 数据流与架构
+## 当前能力边界（以代码与测试为准）
 
-```text
-授权本地录音 + 主人歌单偏好
-  → 曲池与七时段确定性编排（server/scheduler.py）
-  → 本地事实卡 + DeepSeek 编辑（默认 fixture 离线桩，server/deepseek_editor.py）
-  → TTS 任务包导出（server/tts_exchange.py）→ 独立批量合成（tools/tts/）
-  → NAS 严格校验、缓存隔离与独立批准 → 48 kHz 统一采样时间线混音（server/production_mixer.py）
-  → 全日时长/响度/静音质检与原子发布 → FastAPI Range 服务（server/app.py）+ React 校时播放器（src/LiveRadioApp.tsx）
-```
-
-NAS 侧只需 CPU 与 FFmpeg，不需要常驻 CUDA / GPU。
-
----
-
-## 目录说明
-
-| 路径 | 职责与当前状态 |
+| 状态分类 | 具体能力 |
 | --- | --- |
-| `src/` | React + TypeScript + Vite 前端（`/` 正式电台、`/demo` 独立预演、Stage/PanelShell/LiveReceiver）【现在能用】 |
-| `server/` | Python 3.12 + FastAPI + SQLite WAL 后端、扫描、排程、编剧、TTS 交换、48k 混音、Worker 与 CLI【现在能用】 |
-| `public/radio/` | `firelight-30-v1` 横竖屏 30s H.264 24fps 视频与真实第 0 帧 WebP 海报【现在能用，默认静音待人工听审】 |
-| `tools/tts/` | 单 GPU 批量合成、Drive 断点直传、NAS 调度与离线契约测试（仅合成测试音色预览）【已写原型，真实 Drive/Colab CLI 待真机授权联调】 |
-| `integrations/ncm/` | `@music163/ncm-cli@0.1.7` 只读歌单元数据适配器（不下载、不推流）【已写原型，待本机授权联调】 |
-| `tools/review/` | 独立离线审查探针（仅用于隔离临时 SQLite 库）【现在能用】 |
-| `scripts/` | `verify_stage_media.py` 媒体编码/帧数/解码完整性校验脚本【现在能用】 |
-| `tests/` / `tests_py/` | Vitest 前端回归测试（34 项）与 pytest 后端回归测试【现在能用】 |
-| `docs/` | 运维、网易云、Colab、舞台媒体与测试矩阵文档【现在能用】 |
+| **现在能离线跑** | React/Vite 前端（`/` + `/demo` + 37 项 Vitest 回归）；Python 3.12 + FastAPI + SQLite WAL 后端与只读 Range 媒体服务；`m1-demo` 纵向闭环（合成带标签音频 + LRC + 脱敏 NCM 匹配 + 事实绑定编剧 + 双向溯源报告）；`pool-capacity` 曲池容量测算与两日 24h 合成排期 dry-run；10 分钟 48 kHz 双声道交叠信号样带（`build-audition-10m`）；`verify_stage_media.py` 舞台媒体完整探测校验。 |
+| **代码已实现但仅替身验证** | `tools/tts/` 批量合成、Drive 断点直传与 NAS 调度器（离线替身 + 真实服务端 importer 8/8 通过）；`integrations/ncm/ncm_reader.py` 只读适配器（假执行器单测通过）；`server/deepseek_editor.py`（默认 `fixture` 离线桩）。 |
+| **后续真机验证** | 真实 NAS（x86_64 / arm64）24 小时编码与反代 Range 压测；真机双设备校时同步与 Safari/iOS 30s 房间声听审；真实授权的 DeepSeek API、Colab/Drive 端到端回传、本机 `ncm-cli` 同步与获准角色音色审批。 |
+| **尚未实现（已列路线图）** | `M3-01` 生产整日渲染完全切换至统一 48 kHz 交叠混音内核（当前试听内核已验，生产全量接入在下一阶段）；`M3-02` 移除 `evergreen` 对 90s 演示音的调用；`M3-03` Worker 写稿与导出检查点拆分；简洁的主人曲库管理页（当前全通过私有 CLI 操作）。 |
 
 ---
 
-## 最短可跑路径（Linux / macOS）
+## 最短可跑路径（Linux / macOS，零账号、零 NAS、零 GPU）
 
-环境要求：**Node 24.15+**（遵循 `package.json` `engines`）、**Python 3.12**、**FFmpeg / ffprobe**。
+环境要求：**Node 24.15+**（见 `package.json` `engines`）、**Python 3.12**、**FFmpeg / ffprobe**。
 
 ```bash
 # 1. 前端依赖、单测与构建
 npm ci
-npm test
-npm run build
+npm run typecheck && npm test && npm run build
 
-# 2. 后端虚拟环境与单测
+# 2. 后端虚拟环境与全套回归（含 M0 / M1 / M2）
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m pytest -q tests_py/
+python -m pytest -v tests_py/
 
-# 3. TTS 离线契约测试（使用真实服务端 importer，零密钥、零 GPU）
+# 3. M1 纵向闭环一键样例（自生成小音频+标签+LRC+离线NCM匹配+事实绑定口播+双向溯源）
+python -m server.cli m1-demo --work-dir runtime/m1-demo
+
+# 4. TTS 离线契约测试（使用真实服务端 importer）与舞台媒体探测
 RADIO_SERVER_ROOT="$PWD" python tools/tts/test_pipeline.py
-
-# 4. 舞台媒体完整探测与解码校验（public/radio 与 dist/radio）
 python scripts/verify_stage_media.py
 ```
 
-### 本地快速启动与试听（隔离测试目录）
-
-```bash
-# 使用独立快速测试目录，绝不继承任何生产 RADIO_*_DIR 覆盖项
-export RADIO_RUNTIME_DIR="$PWD/runtime/quickstart"
-export DEEPSEEK_PROVIDER=fixture
-
-# 生成 10 分钟 48 kHz 立体声交叠信号样带（按输出的 mixM4a 路径试听）
-python -m server.cli build-audition-10m
-
-# 启动 FastAPI 服务（提供 dist 静态页、/demo、/api/v1/* 与 Range 媒体）
-python -m uvicorn server.app:app --host 127.0.0.1 --port 8713
-```
-
-启动后可访问：
-- `http://127.0.0.1:8713/demo`（独立预演与 30s 画面声音试听）
-- `http://127.0.0.1:8713/healthz`、`http://127.0.0.1:8713/readyz`、`http://127.0.0.1:8713/api/v1/now`
-
-> 请勿把单独的 `vite` 开发服务器当成完整后端；`/api/v1/*` 与 `/media/*` 由 FastAPI 提供。
-
 ---
 
-## 文档导航
+## 权威文档导航（每主题唯一入口）
 
-- [NAS 首次部署与日常运维手册](docs/OPERATIONS.md)
-- [网易云 CLI 只读曲库适配说明](docs/NCM.md)
-- [Colab 离线批量 TTS 与 Drive 交接手册](docs/COLAB.md)
-- [舞台媒体规格与 Mac 系统试读指南](docs/MEDIA_STAGE_GUIDE.md)
-- [测试矩阵与未验项清单](docs/TEST_MATRIX.md)
-- [贡献与安全边界](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [许可与素材权利声明](LICENSE)
+- **产品与边界**：[`docs/PRODUCT.md`](docs/PRODUCT.md)（三条路径、听众状态与技术栈边界）
+- **系统架构与决策**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（数据流、SQLite 关系模型、状态机、ADR）
+- **曲库与主人工作流**：[`docs/LIBRARY.md`](docs/LIBRARY.md)（只读快照、标签/LRC/NCM 匹配、五维状态、随手加 20 首歌流程）
+- **节目风格与编剧合同**：[`docs/EDITORIAL.md`](docs/EDITORIAL.md)（七时段、System Prompt、事实作用域绑定与反模板约束）
+- **里程碑与需求追踪**：[`docs/ROADMAP.md`](docs/ROADMAP.md)（`M0`–`M4` 稳定 ID、状态与下一步）
+- **专项操作与验收手册**：
+  - [NAS 部署与日常运维手册](docs/OPERATIONS.md)
+  - [网易云 CLI 只读适配说明](docs/NCM.md)
+  - [Colab 离线批量 TTS 与 Drive 交接手册](docs/COLAB.md)
+  - [舞台媒体规格与 Mac 系统试读指南](docs/MEDIA_STAGE_GUIDE.md)
+  - [测试矩阵与未验项清单](docs/TEST_MATRIX.md)
+  - [贡献与安全边界](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [许可与素材权利声明](LICENSE)
