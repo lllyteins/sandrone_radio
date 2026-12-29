@@ -1,5 +1,7 @@
 # 舞台媒体规格、校验与 Mac 系统试读自测指南
 
+[设计入口](design/README.md) · [产品设计 (P-03)](PRODUCT.md#p-03--画面房间声音与操作) · [NAS 验收 (N-02/N-06)](design/NAS-START.md#n-06--双设备直播回听与舞台)
+
 ## 一、当前舞台视觉资产（`firelight-30-v1`）
 
 `public/radio/` 已部署并校验以下 4 个文件（由 [`src/config/stageMedia.ts`](../src/config/stageMedia.ts) 按内容指纹 `?h=<sha256前8位>` 引用以彻底规避旧版 10s 缓存）：

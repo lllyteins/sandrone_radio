@@ -1,5 +1,7 @@
 # 网易云音乐 CLI 只读适配说明（NCM）
 
+[设计入口](design/README.md) · [曲库规范](LIBRARY.md) · [工程契约 (E-03)](ARCHITECTURE.md#e-03--从加歌到可选曲) · [NAS 验收 (N-03/N-04)](design/NAS-START.md#n-03--少量录音验证入库与加歌)
+
 > **状态标注**：
 > - 【已写原型，离线测试通过】[`integrations/ncm/ncm_reader.py`](../integrations/ncm/ncm_reader.py)（含 `ask`、`lists`、`get_playlist` 及完整性/去重/变动检测）。
 > - 【需要主人本机授权联调】`@music163/ncm-cli@0.1.7` 扫码登录、真实歌单同步、本机 Orpheus / Linux `mpv` 试听。

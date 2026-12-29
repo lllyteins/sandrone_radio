@@ -1,6 +1,8 @@
 # 第七频段 · 曲库、元信息与主人工作流规范（LIBRARY）
 
-> **文档状态**：权威入口（CH0713-DELIVERY-09 起长期维护）。
+[设计入口](design/README.md) · [产品设计 (P-04)](PRODUCT.md#p-04--主人加歌正常情况不填表) · [工程契约 (E-03)](ARCHITECTURE.md#e-03--从加歌到可选曲) · [NAS 验收 (N-03)](design/NAS-START.md#n-03--少量录音验证入库与加歌)
+
+> **文档状态**：权威曲库专项入口（CH0713-DELIVERY-09 起长期维护，与 `ARCHITECTURE.md` `E-03` 互链）。
 
 ## 1. 只读发现与快照机制
 

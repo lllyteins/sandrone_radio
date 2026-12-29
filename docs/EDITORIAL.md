@@ -1,6 +1,8 @@
 # 第七频段 · 节目风格、事实卡与编剧合同（EDITORIAL）
 
-> **文档状态**：权威入口（CH0713-DELIVERY-09 起长期维护）。
+[设计入口](design/README.md) · [产品设计 (P-06)](PRODUCT.md#p-06--主持人栏目与音乐的关系) · [工程契约 (E-05)](ARCHITECTURE.md#e-05--编剧合同与一个必须先对齐的接口) · [NAS 验收 (N-04)](design/NAS-START.md#n-04--编排审稿试音和资源释放)
+
+> **文档状态**：权威编剧专项入口（CH0713-DELIVERY-09 起长期维护，与 `ARCHITECTURE.md` `E-05` 互链）。
 
 ## 1. 两层编剧架构
 
