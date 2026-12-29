@@ -31,6 +31,7 @@ services:
       start_period: 10s
 
   radio-worker:
+    profiles: ["worker"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -47,6 +48,7 @@ services:
       RADIO_WORK_DIR: "/work"
       RADIO_BROADCAST_DIR: "/broadcast"
       RADIO_EXCHANGE_DIR: "/exchange"
+      RADIO_ASSETS_DIR: "/assets"
       # Default provider is offline 'fixture'. Set DEEPSEEK_PROVIDER=deepseek and mount key file to enable live calls.
       DEEPSEEK_PROVIDER: "${DEEPSEEK_PROVIDER:-fixture}"
       DEEPSEEK_BASE_URL: "${DEEPSEEK_BASE_URL:-https://api.deepseek.com}"
@@ -56,8 +58,9 @@ services:
       RADIO_WORKER_INTERVAL_SEC: "${RADIO_WORKER_INTERVAL_SEC:-300}"
       RADIO_WORKER_STRICT_CAPACITY: "${RADIO_WORKER_STRICT_CAPACITY:-true}"
     volumes:
-      # Owner's personal music library is strictly read-only
+      # Owner's personal music library & B-class stinger/room-tone assets are strictly read-only
       - ${RADIO_HOST_MUSIC:-./runtime/music}:/music:ro
+      - ${RADIO_HOST_ASSETS:-./runtime/assets}:/assets:ro
       - ${RADIO_HOST_STATE:-./runtime/state}:/state
       - ${RADIO_HOST_WORK:-./runtime/work}:/work
       - ${RADIO_HOST_BROADCAST:-./runtime/broadcast}:/broadcast
@@ -70,4 +73,42 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
-    # No exposed ports on worker; all admin tasks run via `docker compose exec radio-worker python -m server.cli ...`
+    # No exposed ports on worker; all admin tasks run via `docker compose run --rm --no-deps radio-worker python -m server.cli ...`
+
+  # Optional isolated Node sidecar for @music163/ncm-cli@0.1.7 metadata login & sync (NEVER mounted into radio-web)
+  ncm-cli:
+    profiles: ["ncm"]
+    image: node:24.15.0-slim
+    container_name: sandrone-radio-ncm
+    user: "${RADIO_UID:-1000}:${RADIO_GID:-1000}"
+    working_dir: /exchange
+    environment:
+      HOME: "/ncm-home"
+      NPM_CONFIG_PREFIX: "/ncm-home/.npm-global"
+      PATH: "/ncm-home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    volumes:
+      - ${RADIO_HOST_NCM_HOME:-./runtime/ncm-home}:/ncm-home
+      - ${RADIO_HOST_EXCHANGE:-./runtime/exchange}:/exchange
+    command: ["sleep", "infinity"]
+
+  # Optional isolated TTS runner for Colab CLI + Drive OAuth + tools/tts/private_batch.py (credentials stay on NAS only)
+  tts-runner:
+    profiles: ["tts"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sandrone-radio-tts-runner
+    user: "${RADIO_UID:-1000}:${RADIO_GID:-1000}"
+    working_dir: /app
+    environment:
+      TZ: "Asia/Shanghai"
+      HOME: "/tts-home"
+      RADIO_STATE_DIR: "/state"
+      RADIO_EXCHANGE_DIR: "/exchange"
+      RADIO_DRIVE_CREDENTIALS: "/tts-home/drive_credentials.json"
+    volumes:
+      - ./tools/tts:/app/tools/tts:ro
+      - ${RADIO_HOST_STATE:-./runtime/state}:/state
+      - ${RADIO_HOST_EXCHANGE:-./runtime/exchange}:/exchange
+      - ${RADIO_HOST_TTS_HOME:-./runtime/tts-home}:/tts-home
+    command: ["sleep", "infinity"]

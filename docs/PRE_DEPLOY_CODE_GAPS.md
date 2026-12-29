@@ -97,7 +97,7 @@
 - **验收回归**：注入 `Popen` `OSError`、编码后探测失败、清单写入失败、目录已就位未提交、过期租约执行者尝试提交/清理 5 类故障并验证恢复。
 
 ### T7 · 补齐 Docker/Compose（`/assets:ro`、严格容量、可选 `ncm-cli` / `tts-runner`）与收口回归
-- **状态**：`[ ] 待开始`
+- **状态**：`[x] 已完成`（回归：`tests_py/test_issue1_t7_yesterday_replay_and_compose.py` + 全量后端/前端回归）
 - **关联**：Issue #1 冷启建议、`GAP-04`、`GAP-07`（昨日离线回听独立解析）
 - **代码定位**：`docker-compose.yml`、`.env.example`、`server/app.py`、`docs/PRE_DEPLOY_CODE_GAPS.md`、`docs/ROADMAP.md`
 - **改造内容**：
