@@ -3,12 +3,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .config import load_config
 from .db import connect_db, init_db
+from .deepseek_editor import generate_scripts_for_day_plan, rewrite_single_line
 from .mixer import build_demo_90s_broadcast
+from .pools import add_all_playable_tracks_to_pool, import_pool_metadata
 from .scanner import scan_music_library
+from .scheduler import generate_day_plan
 from .synth_test_audio import ensure_demo_source_assets
+from .tts_exchange import export_tts_packages, import_tts_zip
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,9 +22,43 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("init-demo", help="Generate synthetic test audio, scan library, mix 90s M4A, and publish")
     sub.add_parser("scan", help="Scan read-only music directory into SQLite")
+
+    p_pool = sub.add_parser("import-pool", help="Import/preview track metadata CSV or JSON into a pool")
+    p_pool.add_argument("--pool", required=True, help="Pool ID")
+    p_pool.add_argument("--file", required=True, help="Path to CSV or JSON metadata file")
+    p_pool.add_argument("--apply", action="store_true", help="Apply changes (omit for dry-run preview)")
+
+    p_plan = sub.add_parser("plan", help="Deterministically schedule a full 24h service day")
+    p_plan.add_argument("--date", required=True, help="Service date YYYY-MM-DD")
+    p_plan.add_argument("--pool", default="default", help="Pool ID")
+    p_plan.add_argument("--rev", default="r001", help="Revision ID")
+    p_plan.add_argument("--budget-sec", type=int, default=2400, help="Daily speech soft budget in seconds")
+    p_plan.add_argument("--holiday", default=None, help="Optional holiday tag")
+
+    p_script = sub.add_parser("script", help="Generate and validate scripts for a frozen day plan")
+    p_script.add_argument("--date", required=True)
+    p_script.add_argument("--rev", default="r001")
+
+    p_rewrite = sub.add_parser("rewrite-line", help="Edit a single line and invalidate only its voice take")
+    p_rewrite.add_argument("--line-id", required=True)
+    p_rewrite.add_argument("--display", required=True)
+    p_rewrite.add_argument("--tts", default=None)
+
+    p_exp = sub.add_parser("export-tts", help="Export pending TTS lines into Colab-compatible task packs")
+    p_exp.add_argument("--date", required=True)
+    p_exp.add_argument("--rev", default="r001")
+    p_exp.add_argument("--voice-version", default="sandrone-test-v1")
+
+    p_imp = sub.add_parser("import-tts", help="Validate and import a returned Colab TTS ZIP by jobId")
+    p_imp.add_argument("--job-id", required=True)
+    p_imp.add_argument("--zip", required=True)
+    p_imp.add_argument("--require-publishable", action="store_true")
+
     p_mix = sub.add_parser("build-demo-broadcast", help="Mix and publish 90s real-audio test broadcast")
     p_mix.add_argument("--date", default=None, help="Service date YYYY-MM-DD")
     p_mix.add_argument("--rev", default="r001-demo90s", help="Revision identifier")
+
+    sub.add_parser("jobs", help="List recent pipeline jobs")
     sub.add_parser("status", help="Show current tracks and published broadcast status")
 
     args = parser.parse_args(argv)
@@ -30,6 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "init-demo":
         ensure_demo_source_assets(cfg.music_dir, cfg.work_dir)
         scan_res = scan_music_library(cfg.music_dir, cfg.db_path)
+        add_all_playable_tracks_to_pool(cfg.db_path, "default")
         mix_res = build_demo_90s_broadcast(cfg)
         print(
             json.dumps(
@@ -52,8 +92,74 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "scan":
-        scan_res = scan_music_library(cfg.music_dir, cfg.db_path)
-        print(json.dumps(scan_res.__dict__, ensure_ascii=False, indent=2))
+        print(json.dumps(scan_music_library(cfg.music_dir, cfg.db_path).__dict__, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "import-pool":
+        res = import_pool_metadata(cfg.db_path, args.pool, Path(args.file), preview_only=not args.apply)
+        print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "plan":
+        res = generate_day_plan(
+            cfg.db_path,
+            cfg.channel_id,
+            args.date,
+            args.pool,
+            revision=args.rev,
+            tz_name=cfg.timezone,
+            speech_budget_sec=args.budget_sec,
+            holiday_tag=args.holiday,
+        )
+        print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "script":
+        res = generate_scripts_for_day_plan(cfg.db_path, args.date, args.rev)
+        print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "rewrite-line":
+        res = rewrite_single_line(cfg.db_path, args.line_id, args.display, args.tts)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "export-tts":
+        res = export_tts_packages(
+            cfg.db_path,
+            cfg.exchange_dir,
+            args.date,
+            args.rev,
+            voice_version=args.voice_version,
+        )
+        print(
+            json.dumps(
+                {
+                    "serviceDate": res.service_date,
+                    "revision": res.revision,
+                    "reusedFromCache": res.reused_from_cache,
+                    "exportedLines": res.exported_lines,
+                    "packs": [
+                        {"jobId": p.job_id, "dir": str(p.pack_dir), "lineCount": p.line_count}
+                        for p in res.packs
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "import-tts":
+        res = import_tts_zip(
+            cfg.db_path,
+            cfg.exchange_dir,
+            cfg.state_dir,
+            args.job_id,
+            Path(args.zip),
+            require_publishable=args.require_publishable,
+        )
+        print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "build-demo-broadcast":
@@ -73,6 +179,15 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.command == "jobs":
+        conn = connect_db(cfg.db_path)
+        try:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM jobs ORDER BY updated_at DESC LIMIT 30").fetchall()]
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        finally:
+            conn.close()
         return 0
 
     if args.command == "status":
