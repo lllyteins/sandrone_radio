@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { STAGE_MEDIA_CONFIG } from '../config/stageMedia';
 
 interface StageProps {
@@ -37,6 +37,7 @@ function StageInner({
   const activePosterUrlRef = useRef(variant.posterUrl);
   const activeVideoUrlRef = useRef(variant.videoUrl);
   const switchGenRef = useRef(0);
+  const lastResumeTriggerRef = useRef(resumeTrigger);
   const pendingPhaseRef = useRef<{ phaseSec: number; capturedAtPerf: number; wasPlaying: boolean } | null>(null);
 
   const [videoReady, setVideoReady] = useState(false);
@@ -45,20 +46,22 @@ function StageInner({
   const [videoResumeBlocked, setVideoResumeBlocked] = useState(false);
   const [allowVideo, setAllowVideo] = useState<boolean>(() => computeAllowVideo());
 
-  // Capture current video phase BEFORE orientation/source switch so new orientation resumes seamlessly
-  if (activeVideoUrlRef.current !== variant.videoUrl) {
-    const vid = videoRef.current;
-    if (vid && Number.isFinite(vid.currentTime) && vid.currentTime > 0) {
-      pendingPhaseRef.current = {
-        phaseSec: vid.currentTime,
-        capturedAtPerf: typeof performance !== 'undefined' ? performance.now() : 0,
-        wasPlaying: !vid.paused,
-      };
-    }
-    switchGenRef.current += 1;
+  // Capture video phase in layout effect cleanup BEFORE source switch (never mutate refs during render!)
+  useLayoutEffect(() => {
+    activePosterUrlRef.current = variant.posterUrl;
     activeVideoUrlRef.current = variant.videoUrl;
-  }
-  activePosterUrlRef.current = variant.posterUrl;
+    return () => {
+      const vid = videoRef.current;
+      if (vid && Number.isFinite(vid.currentTime) && vid.currentTime > 0) {
+        pendingPhaseRef.current = {
+          phaseSec: vid.currentTime,
+          capturedAtPerf: typeof performance !== 'undefined' ? performance.now() : 0,
+          wasPlaying: !vid.paused,
+        };
+      }
+      switchGenRef.current += 1;
+    };
+  }, [variant.posterUrl, variant.videoUrl]);
 
   useEffect(() => {
     setVideoReady(false);
@@ -114,9 +117,10 @@ function StageInner({
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [variant.videoUrl, allowVideo, videoFailed, canUnmuteVideo, stageAudioVolume, variant.gain]);
 
-  // Retry blocked video.play() on the next relevant user gesture (e.g. clicking radio play or room audio)
+  // Retry blocked video.play() ONLY when resumeTrigger strictly advances on a fresh user gesture
   useEffect(() => {
-    if (resumeTrigger <= 0) return;
+    if (resumeTrigger === lastResumeTriggerRef.current) return;
+    lastResumeTriggerRef.current = resumeTrigger;
     const video = videoRef.current;
     if (!video || !variant.videoUrl || !allowVideo || videoFailed) return;
     if (!videoResumeBlocked && !video.paused) return;

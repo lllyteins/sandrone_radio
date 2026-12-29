@@ -185,6 +185,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     status TEXT NOT NULL,
     lease_owner TEXT,
     lease_until TEXT,
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
     heartbeat_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
@@ -234,6 +235,10 @@ def init_db(db_path: Path) -> None:
         _ensure_column(conn, "calendar_facts", "region", "TEXT NOT NULL DEFAULT 'global'")
         _ensure_column(conn, "calendar_facts", "fact_tier", "TEXT NOT NULL DEFAULT 'station_calendar'")
         _ensure_column(conn, "calendar_facts", "character_relations", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "jobs", "lease_epoch", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "voice_takes", "purpose", "TEXT NOT NULL DEFAULT 'preview'")
+        _ensure_column(conn, "voice_takes", "approved_at", "TEXT")
+        _ensure_column(conn, "voice_takes", "approved_by", "TEXT")
         conn.commit()
     finally:
         conn.close()

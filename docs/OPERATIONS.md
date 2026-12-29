@@ -1,0 +1,125 @@
+# NAS 首次启动与日常运维手册（OPERATIONS）
+
+> **状态标注**：
+> - 【现在能用】Docker Compose 编排、扫描、曲池预览/导入、24h 排程、fixture 编剧、TTS 离线导出/导入、48k 混音、严格质检发布、回滚、安全 dry-run 清理、Range 接口。
+> - 【需要主人资源】授权本地音乐文件（`/music:ro`）、私有台标/房间底噪（`/assets:ro`）、可选 DeepSeek API Key、获准的正式角色音色。
+> - 【待目标真机实测】目标 NAS（x86_64 / arm64）24 小时全天连续编码耗时、RSS 峰值、磁盘水位与反代 Range 吞吐。
+
+---
+
+## 1. 资源清单与目录挂载
+
+SQLite WAL 与作业状态**必须放在 NAS 本地 SSD**（禁止放在 SMB/NFS 网络共享盘）；媒体与发布目录可放在 NAS 本机大盘，且 `staging` 必须与目标发布目录位于同一文件系统以保证原子改名。
+
+提前创建绝对路径并确认容器实际 `RADIO_UID:RADIO_GID`（以下为示例路径，非实机探测结果）：
+
+- `RADIO_HOST_MUSIC=/volume1/music-radio` → `/music:ro`（只读，合法可解码的真实录音）
+- `RADIO_HOST_STATE=/volume1/radio/state` → `/state`（SQLite DB、作业租约、语音缓存）
+- `RADIO_HOST_WORK=/volume1/radio/work` → `/work`（临时文件与 10 分钟样带）
+- `RADIO_HOST_BROADCAST=/volume1/radio/broadcast` → `/broadcast`（不可变已发布版本，`radio-web` 只读挂载）
+- `RADIO_HOST_EXCHANGE=/volume1/radio/exchange` → `/exchange`（TTS 任务包、回包收据与隔离区）
+- 规划私有素材目录 `/assets:ro`：台标（如 `wood`）、可循环无口播房间底噪、获准常青片等；**无资产时预检会明确阻断报错，切勿拿背景视频混合声重复铺底**。
+
+所有音源、临时缓存、OAuth 凭证、账号、私钥、原始台本与成片均**不入 Git、不进 Docker 构建上下文**（见 `.gitignore` 与 `.dockerignore`）。
+
+---
+
+## 2. 容量与性能核算
+
+- **AAC-LC 160 kbps 全天成品**：约 `1.728 GB / 天`
+- **48 kHz 立体声中间 PCM**：32-bit float 约 `33.18 GB / 天`，16-bit 约 `16.59 GB / 天` —— 后端采用流式分块编码，严禁将全天 PCM 驻留内存或完整落盘
+- **24 kHz 单声道 PCM16 语音缓存**：每 `2400 s` 口播约 `115.2 MB`
+- 按留存天数、回滚版本、当前 staging、语音缓存、数据库备份及 **≥ 20% 磁盘余量**分别核算每块盘；请先在目标硬件实测 10 分钟、1 小时与全天耗时后再设定截止时间与留存天数，勿按开发机线性外推。
+- 宿主机启用 NTP 校时，服务日时区固定 `Asia/Shanghai`。
+
+---
+
+## 3. 冷启验证（零密钥安全默认）
+
+1. 复制 `.env.example` 为 `.env` 并填写真实路径（默认 `DEEPSEEK_PROVIDER=fixture`、`RADIO_BIND_HOST=127.0.0.1`、`RADIO_PORT=8713`）。
+2. 如需启用真实 DeepSeek，仅向 `radio-worker` 以只读方式挂载 `./secrets/deepseek_api_key:/run/secrets/deepseek_api_key:ro`（对 `radio-web` 不可见），并将 `DEEPSEEK_PROVIDER=deepseek`。
+3. 校验并冷启 Web 服务：
+   ```bash
+   docker compose --env-file .env config --quiet
+   docker compose --env-file .env build
+   docker compose --env-file .env up -d radio-web
+   curl -fsS http://127.0.0.1:8713/healthz
+   curl -fsS http://127.0.0.1:8713/api/v1/now
+   ```
+   无已发布节目时 `/readyz` 返回 503、`/api/v1/now` 返回 `offline`，属于正常保护。
+4. 一次性初始化请用 `docker compose run --rm --no-deps radio-worker python -m server.cli ...`，避免与常驻 worker 同时修改同一计划。
+5. 主机反代（Nginx / Caddy）走 HTTPS 或家庭 VPN，**保留 `Range` 与 `If-Range`、关闭媒体动态 gzip 压缩、不缓存 404**，默认不向公网开放。
+
+---
+
+## 4. 曲库扫描与精选池导入
+
+```bash
+# 1. 扫描只读曲库
+docker compose run --rm --no-deps radio-worker python -m server.cli scan
+
+# 2. 先只读预览元数据导入（核对 matched > 0、unmatched_paths、row_errors）
+docker compose run --rm --no-deps radio-worker python -m server.cli import-pool \
+  --pool default --file /exchange/pool_meta.csv
+
+# 3. 确认无误后再应用
+docker compose run --rm --no-deps radio-worker python -m server.cli import-pool \
+  --pool default --file /exchange/pool_meta.csv --apply
+```
+
+- CSV 表头参考 `docs/sample_pool_metadata.csv`，务必使用相对于 `/music` 的真实路径。
+- `worker` 默认读取 `RADIO_WORKER_POOL_ID`（默认 `default`）且**绝不自动扩充人工精选池**（`auto_expand_pool=False`）。
+- **切勿在生产库运行 `init-demo` 或 `build-demo-broadcast`**（这两个命令已强制隔离至 `demo_sandbox/`，不会修改生产库，也不可作为生产开播手段）。
+
+---
+
+## 5. 每日生产流程与自动调度
+
+按服务日 `<D>`（如 `2026-12-30`）与修订号 `<R>`（如 `r001`）：
+
+```bash
+# 1. 排程 → 写稿 → 导出 TTS 包（以预览或生产用途明确区分）
+docker compose run --rm --no-deps radio-worker python -m server.cli plan --date <D> --rev <R> --pool default --budget-sec 2400
+docker compose run --rm --no-deps radio-worker python -m server.cli script --date <D> --rev <R>
+docker compose run --rm --no-deps radio-worker python -m server.cli export-tts --date <D> --rev <R> --voice-version <V> --reference-id <REF_SHA> --purpose production
+
+# 2. 从 Colab/独立合成取回 ZIP 后严格校验导入（正式发布须加 --require-publishable）
+docker compose run --rm --no-deps radio-worker python -m server.cli import-tts --job-id <JOB_ID> --zip /exchange/incoming/<FILE>.zip --require-publishable
+
+# 3. 流式渲染 48kHz 成品 → 严格全日质检并原子发布
+docker compose run --rm --no-deps radio-worker python -m server.cli render --date <D> --rev <R>
+docker compose run --rm --no-deps radio-worker python -m server.cli publish --date <D> --rev <R>
+```
+
+确认首次闭环无误后，再启动常驻调度器：
+```bash
+docker compose --env-file .env up -d radio-worker
+docker compose exec radio-worker python -m server.cli jobs
+docker compose exec radio-worker python -m server.cli status
+```
+
+默认日间节点（按持久状态机推进，支持重启与跨 tick 续跑）：前一日 `08:00` 排程 → `09:00` 写稿导出 → `18:00` 验声检查 → `20:00`（仅 `validated`）渲染 → `22:00`（仅 `ready`）质检预发布 → 次日 `00:00` 自动换日。
+
+---
+
+## 6. 验收、备份、回滚与清理
+
+- **Range 实测**（有 `mediaUrl` 后）：
+  ```bash
+  curl -i -H 'Range: bytes=0-15' "http://127.0.0.1:8713/media/<D>/<R>/day.m4a"
+  ```
+  预期返回 `206 Partial Content`、16 字节、`Accept-Ranges: bytes`、`Content-Range` 与 `ETag`。
+- **SQLite 热备份**（WAL 安全）：
+  ```bash
+  sqlite3 /volume1/radio/state/radio.sqlite3 ".backup '/volume1/radio/state/backup_$(date +%Y%m%d).sqlite3'"
+  ```
+- **严格回滚**（与正式发布执行等价的全日 QC）：
+  ```bash
+  docker compose exec radio-worker python -m server.cli rollback --date <D>
+  ```
+- **安全清理**（默认只预览候选列表，绝不删除在播、回滚历史、`ready`/`rendering` 与 `evergreen`）：
+  ```bash
+  docker compose exec radio-worker python -m server.cli cleanup
+  # 人工核对候选后再加 --confirm 执行删除
+  docker compose exec radio-worker python -m server.cli cleanup --confirm
+  ```

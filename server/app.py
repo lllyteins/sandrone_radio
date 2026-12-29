@@ -268,6 +268,27 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    def _is_visible_published(svc_date: str, revision: str, now_ms: int) -> bool:
+        """Only allow currently published or historical revisions <= today (or evergreen). Never leak future days."""
+        today_str = datetime.fromtimestamp(now_ms / 1000, tz=ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d")
+        if svc_date != "evergreen" and svc_date > today_str:
+            return False
+        conn = connect_db(cfg.db_path)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM published_days WHERE service_date = ? AND revision = ?",
+                (svc_date, revision),
+            ).fetchone()
+            if row:
+                return True
+            hist = conn.execute(
+                "SELECT 1 FROM published_history WHERE service_date = ? AND revision = ?",
+                (svc_date, revision),
+            ).fetchone()
+            return hist is not None
+        finally:
+            conn.close()
+
     @app.get("/api/v1/schedule")
     def get_schedule(
         day: str | None = Query(default=None),
@@ -284,13 +305,19 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
         revision = rev or pub["revision"]
         if not SAFE_SEGMENT_RE.match(svc_date) or not SAFE_SEGMENT_RE.match(revision):
             raise HTTPException(status_code=400, detail="invalid_identifier")
+        if not _is_visible_published(svc_date, revision, now_ms):
+            raise HTTPException(status_code=404, detail="revision_not_published_or_future")
 
         manifest_path = cfg.broadcast_dir / svc_date / revision / "manifest.json"
         if not manifest_path.is_file():
             raise HTTPException(status_code=404, detail="manifest_not_found")
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        _, _, offset_ms = _compute_cycle_window(pub, now_ms)
+        # Project past service dates as fully aired (never apply today's offset to yesterday!)
+        if svc_date != "evergreen" and pub["service_date"] != "evergreen" and svc_date < pub["service_date"]:
+            offset_ms = int(manifest["durationMs"])
+        else:
+            _, _, offset_ms = _compute_cycle_window(pub, now_ms)
         raw_events = manifest.get("events", [])
 
         projected: list[dict[str, Any]] = []
@@ -341,6 +368,8 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
         revision = rev or pub["revision"]
         if not SAFE_SEGMENT_RE.match(svc_date) or not SAFE_SEGMENT_RE.match(revision):
             raise HTTPException(status_code=400, detail="invalid_identifier")
+        if not _is_visible_published(svc_date, revision, now_ms):
+            raise HTTPException(status_code=404, detail="revision_not_published_or_future")
 
         cues_path = cfg.broadcast_dir / svc_date / revision / "cues.json"
         if not cues_path.is_file():
@@ -348,7 +377,7 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
 
         data = json.loads(cues_path.read_text(encoding="utf-8"))
         # For a past service_date (replay), allow full duration; for active service_date, enforce anti-spoiler ceiling
-        if svc_date < pub["service_date"]:
+        if svc_date != "evergreen" and pub["service_date"] != "evergreen" and svc_date < pub["service_date"]:
             allowed_ceiling_ms = min(toMs, int(data.get("durationMs") or toMs))
         else:
             _, _, offset_ms = _compute_cycle_window(pub, now_ms)
@@ -391,6 +420,8 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
     ):
         if not SAFE_SEGMENT_RE.match(day) or not SAFE_SEGMENT_RE.match(revision):
             raise HTTPException(status_code=400, detail="invalid_media_path")
+        if not _is_visible_published(day, revision, clock_fn()):
+            raise HTTPException(status_code=404, detail="media_not_published_or_future")
 
         media_path = (cfg.broadcast_dir / day / revision / "day.m4a").resolve()
         try:

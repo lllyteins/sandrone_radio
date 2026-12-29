@@ -686,6 +686,10 @@ def generate_scripts_for_day_plan(
                 "DELETE FROM plan_lines WHERE service_date = ? AND revision = ? AND event_id = ? AND status != 'voiced'",
                 (service_date, revision, sid),
             )
+            dir_payload = dict(out.get("direction") or {})
+            dir_payload["decision"] = out.get("decision", "speak")
+            if dir_payload["decision"] == "music_only":
+                lines = []
             conn.execute(
                 """
                 UPDATE plan_events
@@ -694,7 +698,7 @@ def generate_scripts_for_day_plan(
                 """,
                 (
                     out.get("teaser"),
-                    json.dumps(out.get("direction") or {}, ensure_ascii=False),
+                    json.dumps(dir_payload, ensure_ascii=False),
                     out.get("memory") or "",
                     json.dumps(out.get("factIds") or [], ensure_ascii=False),
                     sid,

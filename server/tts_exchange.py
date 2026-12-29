@@ -5,6 +5,7 @@ import io
 import json
 import math
 import struct
+import uuid
 import wave
 import zipfile
 from dataclasses import dataclass
@@ -25,15 +26,59 @@ def compute_voice_cache_key(
     script_hash: str,
     voice_version: str,
     model_settings_hash: str,
+    reference_id: str = "",
+    seed: int = 713,
+    purpose: str = "preview",
 ) -> str:
+    """
+    Content-addressed cache key binding:
+    normalized text hash + voiceVersion + modelSettingsHash + referenceId + seed + purpose.
+    Ensures changing referenceId or mixing preview/production NEVER collides!
+    """
     return hashlib.sha256(
-        f"{script_hash}|{voice_version}|{model_settings_hash}".encode("utf-8")
+        f"{script_hash}|{voice_version}|{model_settings_hash}|{reference_id}|{seed}|{purpose}".encode("utf-8")
     ).hexdigest()[:24]
 
 
 def _hash_model_settings(model_settings: dict[str, Any]) -> str:
     canonical = json.dumps(model_settings, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _finalize_plan_voice_status(conn, service_date: str, revision: str, now_iso: str) -> tuple[bool, str]:
+    """
+    Recompute day_plans.status from actual plan_lines state:
+    - All lines voiced & publishable=1 (or 0 lines) -> 'validated'
+    - All lines voiced but >=1 preview (publishable=0) -> 'preview_voiced'
+    - Any line still pending_voice -> 'awaiting_voice'
+    Never downgrades an already 'ready' or 'published' plan!
+    """
+    plan = conn.execute(
+        "SELECT status FROM day_plans WHERE service_date = ? AND revision = ?",
+        (service_date, revision),
+    ).fetchone()
+    if not plan or plan["status"] in ("ready", "published"):
+        return True, (str(plan["status"]) if plan else "missing")
+
+    unvoiced = conn.execute(
+        "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND status != 'voiced'",
+        (service_date, revision),
+    ).fetchone()["n"]
+    unpublishable = conn.execute(
+        "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND publishable != 1",
+        (service_date, revision),
+    ).fetchone()["n"]
+
+    if unvoiced == 0:
+        new_status = "validated" if unpublishable == 0 else "preview_voiced"
+    else:
+        new_status = "awaiting_voice"
+
+    conn.execute(
+        "UPDATE day_plans SET status = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+        (new_status, now_iso, service_date, revision),
+    )
+    return (unvoiced == 0), new_status
 
 
 @dataclass
@@ -66,16 +111,20 @@ def export_tts_packages(
     gap_ms: int = 480,
     reference_id: str | None = None,
     allow_preview_cache: bool = False,
+    purpose: str | None = None,
 ) -> ExportSummary:
     """
     Export pending TTS lines for (service_date, revision) into Colab-compatible task packs:
-    - Links cached voice_takes matching (script_hash, voice_version, model_settings_hash).
-      By default ONLY reuses publishable=1 takes so preview takes NEVER hijack production!
-    - Batches remaining lines (<= 100 lines/pack, <= 90 chars/line, no '|' or newline).
+    - Binds cache lookup to (script_hash, voice_version, model_settings_hash, reference_id, seed, purpose).
+    - Changing reference_id ALWAYS misses old reference's cache and exports fresh packs!
+    - When 0 new packs are needed (all cached or pure music), calls finalize so day_plans.status advances cleanly.
     """
     init_db(db_path)
     settings = model_settings or {"model": "Qwen3-TTS-1.7B-Base", "language": "Chinese", "streaming": False}
     settings_hash = _hash_model_settings(settings)
+    ref_norm = str(reference_id or "").strip()
+    eff_purpose = purpose or ("preview" if allow_preview_cache else "production")
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     reused = 0
     pending: list[dict[str, Any]] = []
@@ -92,10 +141,29 @@ def export_tts_packages(
 
         for r in rows:
             row = dict(r)
-            if row["status"] == "voiced" and row["take_id"] and (allow_preview_cache or row["publishable"] == 1):
-                continue
+            cache_key = compute_voice_cache_key(
+                row["script_hash"],
+                voice_version,
+                settings_hash,
+                reference_id=ref_norm,
+                seed=seed,
+                purpose=eff_purpose,
+            )
+            # Only skip an already-voiced line if its bound take matches THIS exact identity:
+            # - When reference_id is explicitly provided, cache_key MUST match (ref1 -> ref2 always misses!)
+            # - When reference_id is omitted, keep already-voiced take matching voice_version + settings_hash
+            if row["status"] == "voiced" and row["take_id"]:
+                bound = conn.execute(
+                    "SELECT cache_key, voice_version, model_settings_hash, publishable FROM voice_takes WHERE take_id = ?",
+                    (row["take_id"],),
+                ).fetchone()
+                if bound and (allow_preview_cache or bound["publishable"] == 1):
+                    if ref_norm:
+                        if bound["cache_key"] == cache_key:
+                            continue
+                    elif bound["voice_version"] == voice_version and bound["model_settings_hash"] == settings_hash:
+                        continue
 
-            cache_key = compute_voice_cache_key(row["script_hash"], voice_version, settings_hash)
             if allow_preview_cache:
                 cached = conn.execute(
                     "SELECT * FROM voice_takes WHERE cache_key = ?",
@@ -103,7 +171,7 @@ def export_tts_packages(
                 ).fetchone()
             else:
                 cached = conn.execute(
-                    "SELECT * FROM voice_takes WHERE cache_key = ? AND publishable = 1",
+                    "SELECT * FROM voice_takes WHERE cache_key = ? AND publishable = 1 AND purpose = 'production'",
                     (cache_key,),
                 ).fetchone()
             if cached:
@@ -125,17 +193,26 @@ def export_tts_packages(
             else:
                 pending.append(row)
 
+        if not pending:
+            _finalize_plan_voice_status(conn, service_date, revision, now_iso)
+
     packs: list[ExportedPack] = []
     seen_ids: set[str] = set()
     outgoing_root = exchange_dir / "outgoing"
     outgoing_root.mkdir(parents=True, exist_ok=True)
+    run_id = uuid.uuid4().hex[:12]
 
     for batch_idx in range(0, len(pending), MAX_LINES_PER_PACK):
         chunk = pending[batch_idx : batch_idx + MAX_LINES_PER_PACK]
         part_num = batch_idx // MAX_LINES_PER_PACK + 1
-        job_id = f"tts-{service_date.replace('-', '')}-{revision}-p{part_num:02d}"
+        base_job_id = f"tts-{service_date.replace('-', '')}-{revision}-p{part_num:02d}"
+        job_id = base_job_id
         pack_dir = outgoing_root / job_id
-        pack_dir.mkdir(parents=True, exist_ok=True)
+        if pack_dir.exists():
+            # Never silently overwrite an existing immutable manifest directory!
+            job_id = f"{base_job_id}-{run_id[:6]}"
+            pack_dir = outgoing_root / job_id
+        pack_dir.mkdir(parents=True, exist_ok=False)
 
         req_lines = []
         txt_lines = []
@@ -166,17 +243,19 @@ def export_tts_packages(
         manifest_path = pack_dir / "nas_manifest.json"
         manifest_payload = {
             "jobId": job_id,
+            "runId": run_id,
             "serviceDate": service_date,
             "revision": revision,
             "voiceVersion": voice_version,
-            "referenceId": reference_id,
+            "referenceId": ref_norm or None,
+            "purpose": eff_purpose,
             "modelSettings": settings,
             "modelSettingsHash": settings_hash,
             "seed": seed,
             "gapMs": gap_ms,
             "expectedCount": len(req_lines),
             "lineHashes": line_hashes,
-            "exportedAt": datetime.now(timezone.utc).isoformat(),
+            "exportedAt": now_iso,
         }
         manifest_path.write_text(
             json.dumps(manifest_payload, ensure_ascii=False, indent=2),
@@ -197,7 +276,7 @@ def export_tts_packages(
         with db_session(db_path) as conn:
             conn.execute(
                 "UPDATE day_plans SET status = 'awaiting_voice', updated_at = ? WHERE service_date = ? AND revision = ?",
-                (datetime.now(timezone.utc).isoformat(), service_date, revision),
+                (now_iso, service_date, revision),
             )
 
     return ExportSummary(
@@ -236,8 +315,8 @@ def _validate_pcm16_24k_mono_wav(raw_bytes: bytes) -> tuple[int, float]:
         raise ValueError(f"Expected mono WAV (1 channel), got {channels}")
     if sw != 2:
         raise ValueError(f"Expected 16-bit PCM WAV, got {sw * 8}-bit")
-    if nframes <= 0:
-        raise ValueError("Empty WAV clip")
+    if nframes <= 0 or len(pcm) != nframes * 2:
+        raise ValueError("Empty or truncated WAV clip")
 
     duration_ms = int(round((nframes / sr) * 1000))
     if duration_ms < 100:
@@ -270,11 +349,10 @@ def import_tts_zip(
     require_publishable: bool = False,
 ) -> ImportSummary:
     """
-    Validate and transactionally import a Colab TTS return ZIP against its NAS manifest.
-    - Never executes code or extracts raw references/unknown files.
-    - Rejects path traversal, zip bombs, wrong day/job/scriptHash, missing/duplicate IDs,
-      and invalid WAV specs.
-    - Stores validated clips in content-addressed voice_cache so single-line edits reuse valid takes.
+    Validate and transactionally import a Colab TTS return ZIP against its NAS manifest:
+    - Physically isolates preview vs production cache dirs (`voice_cache/preview/` vs `voice_cache/production/`).
+    - Verifies active plan lines BEFORE writing any bytes to disk.
+    - NEVER overwrites an approved production take (`publishable=1`) with an older preview take (`publishable=0`).
     """
     init_db(db_path)
     manifest_path = exchange_dir / "outgoing" / job_id / "nas_manifest.json"
@@ -287,6 +365,7 @@ def import_tts_zip(
     settings_hash: str = manifest["modelSettingsHash"]
     service_date: str = manifest["serviceDate"]
     revision: str = manifest["revision"]
+    manifest_seed: int = int(manifest["seed"])
 
     if not zip_path.is_file():
         raise ValueError(f"ZIP file not found: {zip_path}")
@@ -307,8 +386,8 @@ def import_tts_zip(
 
         if int(cues_doc.get("sampleRate", 0)) != EXPECTED_TTS_SAMPLE_RATE:
             raise ValueError(f"cues.json sampleRate must be {EXPECTED_TTS_SAMPLE_RATE}")
-        if "seed" not in cues_doc or int(cues_doc["seed"]) != int(manifest["seed"]):
-            raise ValueError(f"Seed missing or mismatch: zip={cues_doc.get('seed')} vs manifest={manifest['seed']}")
+        if "seed" not in cues_doc or int(cues_doc["seed"]) != manifest_seed:
+            raise ValueError(f"Seed missing or mismatch: zip={cues_doc.get('seed')} vs manifest={manifest_seed}")
 
         raw_publishable = cues_doc.get("publishable")
         if not isinstance(raw_publishable, bool):
@@ -316,6 +395,8 @@ def import_tts_zip(
         publishable = raw_publishable
         if require_publishable and not publishable:
             raise ValueError("ZIP is marked publishable=false and cannot be promoted to production")
+
+        take_purpose = "production" if publishable else "preview"
 
         got_voice = str(cues_doc.get("voice") or "").strip()
         if not got_voice or got_voice != voice_version:
@@ -348,7 +429,6 @@ def import_tts_zip(
             if cfile not in zf.namelist():
                 raise ValueError(f"Missing WAV file '{cfile}' referenced by cue '{cid}'")
 
-            # Mandatory ttsText hash verification against manifest scriptHash
             cue_tts = str(cue.get("ttsText") or "").strip()
             if not cue_tts:
                 raise ValueError(f"Cue '{cid}' missing required ttsText for scriptHash verification")
@@ -357,8 +437,17 @@ def import_tts_zip(
                 raise ValueError(f"Stale scriptHash for {cid}: text does not match manifest")
 
             wav_bytes = zf.read(cfile)
+            if cue.get("sha256") and hashlib.sha256(wav_bytes).hexdigest() != cue["sha256"]:
+                raise ValueError(f"WAV sha256 mismatch for {cid}")
             dur_ms, peak_db = _validate_pcm16_24k_mono_wav(wav_bytes)
-            cache_key = compute_voice_cache_key(expected_hashes[cid], voice_version, settings_hash)
+            cache_key = compute_voice_cache_key(
+                expected_hashes[cid],
+                voice_version,
+                settings_hash,
+                reference_id=got_ref,
+                seed=manifest_seed,
+                purpose=take_purpose,
+            )
             validated_items.append(
                 {
                     "line_id": cid,
@@ -375,13 +464,28 @@ def import_tts_zip(
         if missing_ids:
             raise ValueError(f"Missing expected lines in ZIP: {sorted(missing_ids)[:5]}")
 
-    # Write validated WAVs into content-addressed voice_cache and commit transactionally
-    cache_dir = state_dir / "voice_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).isoformat()
 
+    # Verify active plan lines BEFORE writing any bytes to disk!
+    with db_session(db_path) as conn:
+        for item in validated_items:
+            row = conn.execute(
+                """
+                SELECT line_id, script_hash, status, publishable FROM plan_lines
+                WHERE line_id = ? AND service_date = ? AND revision = ?
+                """,
+                (item["line_id"], service_date, revision),
+            ).fetchone()
+            if not row or row["script_hash"] != item["script_hash"]:
+                raise ValueError(
+                    f"Stale TTS import rejected before disk write: line {item['line_id']} no longer matches active plan_lines"
+                )
+
+    # Write validated WAVs into purpose-isolated content-addressed voice_cache
+    cache_dir = state_dir / "voice_cache" / take_purpose
+    cache_dir.mkdir(parents=True, exist_ok=True)
     for item in validated_items:
-        rel_path = f"voice_cache/{item['cache_key']}.wav"
+        rel_path = f"voice_cache/{take_purpose}/{item['cache_key']}.wav"
         target_wav = state_dir / rel_path
         tmp_wav = state_dir / f"{rel_path}.tmp"
         tmp_wav.write_bytes(item["wav_bytes"])
@@ -390,16 +494,18 @@ def import_tts_zip(
 
     with db_session(db_path) as conn:
         for item in validated_items:
+            # Never overwrite an approved production take with a preview take
             conn.execute(
                 """
                 INSERT INTO voice_takes (
                     cache_key, take_id, script_hash, voice_version, model_settings_hash,
-                    wav_rel_path, duration_ms, peak_db, sample_rate, channels, publishable, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    wav_rel_path, duration_ms, peak_db, sample_rate, channels, publishable, purpose, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
                     duration_ms=excluded.duration_ms,
                     peak_db=excluded.peak_db,
-                    publishable=excluded.publishable
+                    publishable=CASE WHEN voice_takes.publishable = 1 THEN 1 ELSE excluded.publishable END,
+                    purpose=CASE WHEN voice_takes.publishable = 1 THEN voice_takes.purpose ELSE excluded.purpose END
                 """,
                 (
                     item["cache_key"],
@@ -412,14 +518,17 @@ def import_tts_zip(
                     item["peak_db"],
                     EXPECTED_TTS_SAMPLE_RATE,
                     1 if publishable else 0,
+                    take_purpose,
                     now_iso,
                 ),
             )
+            # Do not downgrade an already approved (publishable=1) plan_line with a preview import
             cur = conn.execute(
                 """
                 UPDATE plan_lines
                 SET take_id = ?, voice_version = ?, duration_ms = ?, publishable = ?, status = 'voiced'
                 WHERE line_id = ? AND service_date = ? AND revision = ? AND script_hash = ?
+                  AND (? = 1 OR publishable = 0)
                 """,
                 (
                     item["take_id"],
@@ -430,29 +539,21 @@ def import_tts_zip(
                     service_date,
                     revision,
                     item["script_hash"],
+                    1 if publishable else 0,
                 ),
             )
-            if cur.rowcount != 1:
-                raise ValueError(
-                    f"Stale or superseded line '{item['line_id']}' for {service_date}/{revision} (0 rows updated)"
-                )
+            if cur.rowcount == 0:
+                # Either line was already publishable=1 and we attempted a preview import (preserve!), or stale
+                existing_line = conn.execute(
+                    "SELECT publishable FROM plan_lines WHERE line_id = ? AND service_date = ? AND revision = ? AND script_hash = ?",
+                    (item["line_id"], service_date, revision, item["script_hash"]),
+                ).fetchone()
+                if not existing_line:
+                    raise ValueError(
+                        f"Stale TTS import rejected: line {item['line_id']} no longer matches active plan_lines"
+                    )
 
-        remaining_unvoiced = conn.execute(
-            "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND status != 'voiced'",
-            (service_date, revision),
-        ).fetchone()["n"]
-        remaining_unpublishable = conn.execute(
-            "SELECT COUNT(*) AS n FROM plan_lines WHERE service_date = ? AND revision = ? AND publishable != 1",
-            (service_date, revision),
-        ).fetchone()["n"]
-        all_voiced = remaining_unvoiced == 0
-        if all_voiced:
-            # publishable=false takes NEVER promote plan to production 'validated'!
-            next_status = "validated" if remaining_unpublishable == 0 else "preview_voiced"
-            conn.execute(
-                "UPDATE day_plans SET status = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
-                (next_status, now_iso, service_date, revision),
-            )
+        all_voiced, _ = _finalize_plan_voice_status(conn, service_date, revision, now_iso)
 
     return ImportSummary(
         job_id=job_id,

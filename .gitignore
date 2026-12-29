@@ -8,13 +8,21 @@ __pycache__/
 *.local
 .env
 .env.*
-# Never commit local NAS runtime state, databases, audio masters, or personal music libraries
+!.env.example
+# Never commit local NAS runtime state, databases, audio masters, secrets, OAuth tokens, or personal libraries
+secrets/
+*oauth*
+*credentials*.json
+*token*.json
+.config/
+.ncm-cli/
 runtime/
 state/
 work/
 broadcast/
 exchange/
 music/
+assets/
 *.sqlite
 *.sqlite3
 *.db

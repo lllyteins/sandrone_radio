@@ -92,7 +92,7 @@ def test_stage_c_streaming_render_publish_rollback_evergreen_and_midnight_rollov
     (r2_dir / "checksums.json").write_text(json.dumps(cs, indent=2), encoding="utf-8")
     publish_revision(cfg, "2026-12-29", "r002", strict_production_qc=False)
 
-    rb = rollback_service_date(cfg, "2026-12-29")
+    rb = rollback_service_date(cfg, "2026-12-29", strict_production_qc=False)
     assert rb["rolledBackToRevision"] == "r001"
 
     # Build Day 2 (2026-12-30) and undated Evergreen emergency programme
