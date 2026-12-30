@@ -197,7 +197,12 @@ def _decode_full_pcm_s16le_48k_stereo(path: Path) -> bytes:
 
 
 def _decode_b_asset_pcm(path: Path, target_samples: int, loop_if_short: bool = False) -> bytes:
-    raw = _decode_to_pcm_s16le_48k_stereo(path, target_samples)
+    """
+    Decode a B-event asset at 48kHz stereo s16le WITHOUT pre-padding zeros:
+    - If shorter than target_samples and loop_if_short=True (e.g. room_tone), seamlessly loop raw audio.
+    - If shorter than target_samples and loop_if_short=False, raise ValueError instead of injecting silence.
+    """
+    raw = _decode_full_pcm_s16le_48k_stereo(path)
     need_bytes = target_samples * 4
     if len(raw) >= need_bytes:
         return raw[:need_bytes]
@@ -211,7 +216,9 @@ def _decode_b_asset_pcm(path: Path, target_samples: int, loop_if_short: bool = F
             chunks.append(raw[:take])
             rem -= take
         return b"".join(chunks)
-    return raw
+    raise ValueError(
+        f"Non-looping B asset {path.name} is too short ({len(raw) // 4} < {target_samples} samples); refusing zero-padding"
+    )
 
 
 def preflight_production_plan(
@@ -502,9 +509,11 @@ def render_plan_streaming_m4a(
         lines_by_event: dict[str, list[dict[str, Any]]] = {}
         for lr in conn.execute(
             """
-            SELECT pl.*, vt.wav_rel_path
+            SELECT pl.*, vt.wav_rel_path, vt.cache_key AS take_cache_key,
+                   w.wav_sha AS approved_wav_sha, w.run AS approval_run
             FROM plan_lines pl
             LEFT JOIN voice_takes vt ON vt.take_id = pl.take_id
+            LEFT JOIN tts_review_wavs w ON w.cache_key = vt.cache_key
             WHERE pl.service_date = ? AND pl.revision = ?
             ORDER BY pl.event_id ASC, pl.seq ASC
             """,
@@ -512,6 +521,12 @@ def render_plan_streaming_m4a(
         ).fetchall():
             d = dict(lr)
             lines_by_event.setdefault(d["event_id"], []).append(d)
+
+        # Pre-load compliant filler candidates from the plan's pool for 48kHz service-day length balancing
+        from .scheduler import _load_pool_candidates
+        pool_fillers = _load_pool_candidates(conn, plan["pool_id"]) if plan["pool_id"] else []
+        for pf_tr in pool_fillers:
+            tracks_by_id.setdefault(pf_tr["id"], pf_tr)
 
     total_est_sec = sum(max(0, int(e["end_sample"]) - int(e["start_sample"])) for e in events) / SAMPLE_RATE_48K
     needed_mb = min_free_mb if min_free_mb is not None else required_disk_mb_for_duration(total_est_sec)
@@ -635,6 +650,7 @@ def render_plan_streaming_m4a(
         cues_out: list[dict[str, Any]] = []
         manifest_events: list[dict[str, Any]] = []
         mix_decisions: list[dict[str, Any]] = []
+        voice_dependencies: list[dict[str, Any]] = []
         cursor_samples = 0
 
         # Filter out empty music_only L/P events so they NEVER emit dead silence holes!
@@ -653,9 +669,132 @@ def render_plan_streaming_m4a(
                     continue
             active_events.append(ev)
 
+        # Rebalance compiled 48kHz timeline to exact target service-day duration for production renders
+        line_gap_samples = int(0.320 * SAMPLE_RATE_48K)
+        if not is_audition:
+            _, _, day_target_samples = compute_service_day_bounds(service_date, plan["timezone"])
+            target_day_samples = int(plan["total_duration_samples_48k"]) if allow_short_test else day_target_samples
+
+            def _estimate_compiled_samples(ev_list: list[dict[str, Any]]) -> int:
+                est = 0
+                prev_ov = 0
+                for j, e in enumerate(ev_list):
+                    if e["kind"] == "M":
+                        s = int(e["end_sample"]) - int(e["start_sample"])
+                        ov = min(prev_ov, s // 2) if prev_ov > 0 else 0
+                        est += s - ov
+                        prev_ov = 0
+                    elif e["kind"] == "B":
+                        est += max(0, int(e["end_sample"]) - int(e["start_sample"]))
+                        prev_ov = 0
+                    else:
+                        el = lines_by_event.get(e["event_id"], [])
+                        sp_s = 0
+                        for li, ln in enumerate(el):
+                            wp = (config.state_dir / ln["wav_rel_path"]) if ln.get("wav_rel_path") else None
+                            if wp and wp.is_file():
+                                sp_s += len(_decode_full_pcm_s16le_48k_stereo(wp)) // 4
+                            if li < len(el) - 1:
+                                sp_s += line_gap_samples
+                        est += sp_s
+                        nxt = ev_list[j + 1] if (j + 1) < len(ev_list) else None
+                        if nxt and nxt["kind"] == "M":
+                            safe_ms = int(nxt.get("overlap_intro_ms") or 0)
+                            edir = json.loads(e.get("direction_json") or "{}")
+                            req_ms = edir.get("requestedOverlapMs")
+                            if safe_ms > 0 and (req_ms is None or int(req_ms) > 0):
+                                eff_ms = min(safe_ms, int(req_ms) if req_ms is not None else min(safe_ms, 2600))
+                                prev_ov = min((eff_ms * SAMPLE_RATE_48K) // 1000, sp_s // 2)
+                            else:
+                                prev_ov = 0
+                        else:
+                            prev_ov = 0
+                return est
+
+            est_total = _estimate_compiled_samples(active_events)
+            deficit = target_day_samples - est_total
+            used_tids = {e.get("track_id") for e in active_events if e["kind"] == "M" and e.get("track_id")}
+            filler_idx = 0
+
+            # 1. Fill deficit with compliant unused tracks from the plan's pool
+            if deficit > 0 and pool_fillers:
+                ordered_fillers = [f for f in pool_fillers if f["id"] not in used_tids] + [
+                    f for f in pool_fillers if f["id"] in used_tids
+                ]
+                for cand in ordered_fillers:
+                    c_dur = int(cand["duration_samples_48k"])
+                    if c_dur <= 0 or c_dur > deficit:
+                        continue
+                    tfile = music_root / cand["rel_path"]
+                    if not tfile.is_file():
+                        continue
+                    filler_idx += 1
+                    active_events.append(
+                        {
+                            "event_id": f"M-fill-{filler_idx:03d}",
+                            "kind": "M",
+                            "title": cand["title"],
+                            "subtitle": cand["artist"],
+                            "track_id": cand["id"],
+                            "start_sample": 0,
+                            "end_sample": c_dur,
+                            "overlap_intro_ms": 0,
+                            "teaser": None,
+                            "direction_json": "{}",
+                            "is_special": 0,
+                        }
+                    )
+                    deficit -= c_dur
+                    mix_decisions.append({"eventId": f"M-fill-{filler_idx:03d}", "action": "balanced_filler_track", "samples": c_dur})
+                    if deficit <= 0:
+                        break
+
+            # 2. Fill remaining tail with loopable room_tone B asset (no dead silence!)
+            if deficit > 0:
+                rt_asset = _resolve_b_asset_path(config, {"intentionalRoomTone": True})
+                if rt_asset is not None:
+                    active_events.append(
+                        {
+                            "event_id": "B-balance-tail",
+                            "kind": "B",
+                            "title": "炉边余温 · 时长配平",
+                            "subtitle": "工坊环境声",
+                            "track_id": None,
+                            "start_sample": 0,
+                            "end_sample": deficit,
+                            "overlap_intro_ms": 0,
+                            "teaser": None,
+                            "direction_json": json.dumps({"intentionalRoomTone": True}),
+                            "is_special": 0,
+                        }
+                    )
+                    mix_decisions.append({"eventId": "B-balance-tail", "action": "balanced_room_tone_tail", "samples": deficit})
+                    deficit = 0
+                elif abs(deficit) > (250 * SAMPLE_RATE_48K) // 1000:
+                    raise PreflightBlockedError(
+                        [
+                            f"Compiled production timeline is short by {deficit / SAMPLE_RATE_48K:.2f}s "
+                            f"(target={target_day_samples / SAMPLE_RATE_48K:.2f}s) and no compliant filler track or loopable room_tone is available"
+                        ]
+                    )
+
+            # 3. Trim excess from trailing loopable B room_tone if present; refuse truncating speech!
+            if deficit < 0:
+                excess = -deficit
+                if active_events and active_events[-1]["kind"] == "B":
+                    tail_dir = json.loads(active_events[-1].get("direction_json") or "{}")
+                    tail_len = int(active_events[-1]["end_sample"]) - int(active_events[-1]["start_sample"])
+                    if tail_dir.get("intentionalRoomTone") and tail_len > excess:
+                        active_events[-1] = dict(active_events[-1])
+                        active_events[-1]["end_sample"] = int(active_events[-1]["start_sample"]) + (tail_len - excess)
+                        excess = 0
+                if excess > (250 * SAMPLE_RATE_48K) // 1000:
+                    raise PreflightBlockedError(
+                        [f"Compiled production timeline exceeds service day by {excess / SAMPLE_RATE_48K:.2f}s; refusing to truncate speech"]
+                    )
+
         pending_overlap_voice_pcm: bytes = b""
         pending_overlap_samples = 0
-        line_gap_samples = int(0.320 * SAMPLE_RATE_48K)
 
         for idx, ev in enumerate(active_events):
             ev_samples = int(ev["end_sample"]) - int(ev["start_sample"])
@@ -810,6 +949,16 @@ def render_plan_streaming_m4a(
                     line_samples = len(line_pcm) // 4
                     if line_samples <= 0:
                         continue
+                    voice_dependencies.append(
+                        {
+                            "lineId": line["line_id"],
+                            "takeId": line.get("take_id"),
+                            "cacheKey": line.get("take_cache_key"),
+                            "wavRelPath": wav_rel,
+                            "wavSha": line.get("approved_wav_sha") or sha256_file(wav_path),
+                            "reviewRun": line.get("approval_run"),
+                        }
+                    )
                     c_start_ms = ((ev_start_sample + written_samples) * 1000) // SAMPLE_RATE_48K
                     c_end_ms = ((ev_start_sample + written_samples + line_samples) * 1000) // SAMPLE_RATE_48K
                     cues_out.append(
@@ -931,6 +1080,7 @@ def render_plan_streaming_m4a(
                         "loudnessLufs": lufs,
                         "truePeakDbtp": tp,
                     },
+                    "voiceDependencies": voice_dependencies,
                     "events": manifest_events,
                 },
                 ensure_ascii=False,
@@ -1131,6 +1281,34 @@ def publish_revision(
         strict_production_qc=strict_production_qc,
         tz_name=config.timezone,
     )
+
+    # Re-verify every frozen voiceDependency (and active plan_lines) against local tts_reviews BEFORE switching pointer!
+    if strict_production_qc and mode == "live":
+        from .tts_exchange import verify_take_local_approval
+
+        voice_deps = manifest.get("voiceDependencies") or []
+        conn = connect_db(config.db_path)
+        try:
+            dep_errors: list[str] = []
+            for dep in voice_deps:
+                ck = dep.get("cacheKey")
+                wrel = dep.get("wavRelPath")
+                frozen_sha = dep.get("wavSha")
+                if not ck:
+                    dep_errors.append(f"Missing cacheKey in manifest voiceDependencies for {dep.get('lineId')}")
+                    continue
+                ok_rev, rev_reason = verify_take_local_approval(conn, config.state_dir, ck, wrel)
+                if not ok_rev:
+                    dep_errors.append(f"Voice dependency {dep.get('lineId')} failed approval re-check ({rev_reason})")
+                elif frozen_sha and wrel and (config.state_dir / wrel).is_file():
+                    actual_sha = sha256_file(config.state_dir / wrel)
+                    if actual_sha != frozen_sha:
+                        dep_errors.append(f"Voice dependency {dep.get('lineId')} WAV SHA changed since render")
+            if dep_errors:
+                raise PreflightBlockedError(dep_errors)
+        finally:
+            conn.close()
+
     now_iso = datetime.now(timezone.utc).isoformat()
 
     with db_session(config.db_path) as conn:

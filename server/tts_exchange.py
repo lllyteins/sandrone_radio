@@ -787,19 +787,27 @@ def revoke_tts_review(
     run_id: str,
     revoked_by: str,
     reason: str = "owner_revoked",
+    broadcast_dir: Path | None = None,
 ) -> dict[str, Any]:
     """
     Audited local revocation of a previously approved TTS run:
+    - Collects ALL unpublished (service_date, revision) plans referencing any affected take BEFORE unbinding
     - Records revocation in tts_review_revocations
     - Marks associated voice_takes as publishable=0, approved_at=NULL, approved_by=NULL
     - Invalidates bound plan_lines (publishable=0, take_id=NULL, status='pending_voice')
-    - Downgrades unpublished day_plans from 'validated' back to 'awaiting_voice'
+    - Atomically downgrades ALL affected unpublished day_plans (validated / rendering / ready) back to 'awaiting_voice',
+      invalidates their render jobs so they must re-render after re-approval, and removes unpublished ready artifacts
+      when broadcast_dir is supplied
     - NEVER alters an already-published broadcast file.
     """
+    import shutil as _shutil
+
     init_db(db_path)
     if not revoked_by or not revoked_by.strip():
         raise ValueError("revoked_by is required")
     now_iso = datetime.now(timezone.utc).isoformat()
+
+    affected_unpublished: list[tuple[str, str]] = []
 
     with db_session(db_path) as conn:
         rev_row = conn.execute("SELECT * FROM tts_reviews WHERE run = ?", (run_id,)).fetchone()
@@ -815,6 +823,10 @@ def revoke_tts_review(
 
         revoked_takes = 0
         revoked_lines = 0
+        affected_plans_set: set[tuple[str, str]] = set()
+        if rev_row["service_date"] and rev_row["revision"]:
+            affected_plans_set.add((str(rev_row["service_date"]), str(rev_row["revision"])))
+
         if cache_keys:
             q_ck = ",".join("?" for _ in cache_keys)
             actual_tids = [
@@ -825,11 +837,19 @@ def revoke_tts_review(
                 ).fetchall()
             ]
             all_tids = list(dict.fromkeys(take_ids + actual_tids))
+            q_tk = ",".join("?" for _ in all_tids)
+
+            # Collect ALL cross-day plans referencing these takes BEFORE unbinding!
+            for pr in conn.execute(
+                f"SELECT DISTINCT service_date, revision FROM plan_lines WHERE take_id IN ({q_tk})",
+                all_tids,
+            ).fetchall():
+                affected_plans_set.add((str(pr["service_date"]), str(pr["revision"])))
+
             revoked_takes = conn.execute(
                 f"UPDATE voice_takes SET publishable = 0, approved_at = NULL, approved_by = NULL WHERE cache_key IN ({q_ck})",
                 cache_keys,
             ).rowcount
-            q_tk = ",".join("?" for _ in all_tids)
             revoked_lines = conn.execute(
                 f"""
                 UPDATE plan_lines
@@ -839,14 +859,33 @@ def revoke_tts_review(
                 all_tids,
             ).rowcount
 
-        conn.execute(
-            """
-            UPDATE day_plans
-            SET status = 'awaiting_voice', updated_at = ?
-            WHERE service_date = ? AND revision = ? AND status IN ('validated', 'ready')
-            """,
-            (now_iso, rev_row["service_date"], rev_row["revision"]),
-        )
+        for svc_date, rev in sorted(affected_plans_set):
+            is_pub = conn.execute(
+                "SELECT 1 FROM published_days WHERE service_date = ? AND revision = ?",
+                (svc_date, rev),
+            ).fetchone()
+            if is_pub:
+                continue
+            cur = conn.execute(
+                """
+                UPDATE day_plans
+                SET status = 'awaiting_voice', updated_at = ?
+                WHERE service_date = ? AND revision = ? AND status IN ('validated', 'rendering', 'ready')
+                """,
+                (now_iso, svc_date, rev),
+            )
+            if cur.rowcount > 0:
+                affected_unpublished.append((svc_date, rev))
+                # Invalidate any completed/running render job so it will re-render after re-approval
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'failed', error_message = ?, updated_at = ?
+                    WHERE service_date = ? AND revision = ? AND step = 'render'
+                    """,
+                    (f"tts_review_revoked:{run_id}", now_iso, svc_date, rev),
+                )
+
         conn.execute(
             """
             INSERT INTO tts_review_revocations (run, revoked_at, revoked_by, reason)
@@ -855,12 +894,19 @@ def revoke_tts_review(
             (run_id, now_iso, revoked_by.strip(), reason.strip() or "owner_revoked"),
         )
 
+    if broadcast_dir is not None:
+        for svc_date, rev in affected_unpublished:
+            unpub_dir = broadcast_dir / svc_date / rev
+            if unpub_dir.is_dir():
+                _shutil.rmtree(unpub_dir, ignore_errors=True)
+
     return {
         "run": run_id,
         "serviceDate": rev_row["service_date"],
         "revision": rev_row["revision"],
         "revokedTakes": revoked_takes,
         "revokedLines": revoked_lines,
+        "invalidatedPlans": [{"serviceDate": d, "revision": r} for d, r in affected_unpublished],
         "revokedBy": revoked_by.strip(),
         "revokedAt": now_iso,
     }
