@@ -1,0 +1,157 @@
+{
+  "note": "手写合同样例，七时段抽取九个位置。每个 case 独立提交，绝不是一个跨时段请求。未列出中间的音乐。所有曲卡、时刻与故事均为虚构测试输入，不可用作事实源或循环词库。",
+  "serviceDate": "2027-01-12",
+  "timezone": "Asia/Shanghai",
+  "cases": [
+    {
+      "spec": {
+        "slotId": "L06", "kind": "L", "daypart": "dawn", "localMinute": 389,
+        "targetSpeechMs": 22000, "maxHan": 85, "maxLines": 4, "greetingAllowed": true, "exactTimeAllowed": false,
+        "allowedFactIds": [], "safeIntroMs": 0,
+        "editorialBrief": {"purpose": "daily", "reason": "开口才发现还有一点困，不必提歌", "threadId": null, "requires": [], "canBack": false, "canPre": false, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "L06", "decision": "speak", "transition": "clean", "teaser": "第二回早安",
+        "lines": [
+          {"displayText": "早。刚才对着没开的麦克风说了一遍。", "ttsText": "早。刚才对着没开的麦克风说了一遍。", "factIds": [], "pauseAfterMs": 370},
+          {"displayText": "那一遍精神些，可惜了。", "ttsText": "那一遍精神些，可惜了。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 0, "storyThread": null, "memoryDelta": []
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "L09", "kind": "L", "daypart": "morning", "localMinute": 567,
+        "targetSpeechMs": 24000, "maxHan": 95, "maxLines": 4, "greetingAllowed": false, "exactTimeAllowed": false,
+        "allowedFactIds": [], "safeIntroMs": 0,
+        "editorialBrief": {"purpose": "daily", "reason": "私下听唱片时怀疑有错音，还没查清", "threadId": "ding", "beat": "open", "requires": [], "canBack": false, "canPre": false, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "L09", "decision": "speak", "transition": "clean", "teaser": "位置不对",
+        "lines": [
+          {"displayText": "这张唱片里，有一声很轻的叮。", "ttsText": "这张唱片里，有一声很轻的叮。", "factIds": [], "pauseAfterMs": 200},
+          {"displayText": "我把唱针往回挪了三次，每次响的地方都不一样。", "ttsText": "我把唱针往回挪了三次，每次响的地方都不一样。", "factIds": [], "pauseAfterMs": 520},
+          {"displayText": "先不怪演奏的人。", "ttsText": "先不怪演奏的人。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 0, "storyThread": "ding", "memoryDelta": ["她在私下听的唱片中听到位置不固定的叮声。"]
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "L12", "kind": "L", "daypart": "noon", "localMinute": 754,
+        "targetSpeechMs": 24000, "maxHan": 95, "maxLines": 4, "greetingAllowed": false, "exactTimeAllowed": false,
+        "allowedFactIds": [], "safeIntroMs": 0, "openThreads": ["她在私下听的唱片中听到位置不固定的叮声。"],
+        "editorialBrief": {"purpose": "daily", "reason": "找到声音的来源，承认误判", "threadId": "ding", "beat": "advance", "requires": ["L09"], "canBack": false, "canPre": false, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "L12", "decision": "speak", "transition": "clean", "teaser": "冤枉唱片了",
+        "lines": [
+          {"displayText": "唱机都关了，那声叮又来了。", "ttsText": "唱机都关了，那声叮又来了。", "factIds": [], "pauseAfterMs": 160},
+          {"displayText": "是我袖口的扣子碰着了杯沿。", "ttsText": "是我袖口的扣子碰着了杯沿。", "factIds": [], "pauseAfterMs": 440},
+          {"displayText": "好吧，我道歉。", "ttsText": "好吧，我道歉。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 0, "storyThread": "ding", "memoryDelta": ["叮声来自袖扣碰杯沿，她承认误判。"]
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "P15", "kind": "P", "daypart": "afternoon", "localMinute": 929,
+        "targetSpeechMs": 55000, "maxHan": 220, "maxLines": 10, "greetingAllowed": false, "exactTimeAllowed": false,
+        "allowedFactIds": [], "safeIntroMs": 0,
+        "editorialBrief": {"purpose": "daily", "reason": "独立短专题：选了三次曲子才发现机偶在等她坐下", "threadId": null, "requires": [], "canBack": false, "canPre": false, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "P15", "decision": "speak", "transition": "clean", "teaser": "给一台机偶挑一首它肯停下来的曲子",
+        "lines": [
+          {"displayText": "有一阵子，屋里那台机偶总跟着我转。", "ttsText": "有一阵子，屋里那台机偶总跟着我转。", "factIds": [], "pauseAfterMs": 230},
+          {"displayText": "我想，给它找点东西听，至少能让它安静一会儿。", "ttsText": "我想，给它找点东西听，至少能让它安静一会儿。", "factIds": [], "pauseAfterMs": 260},
+          {"displayText": "第一首太快，第二首又太慢。等我抱着第三张唱片坐下来，它倒不动了。", "ttsText": "第一首太快，第二首又太慢。等我抱着第三张唱片坐下来，它倒不动了。", "factIds": [], "pauseAfterMs": 400},
+          {"displayText": "那张唱片还在我怀里呢。", "ttsText": "那张唱片还在我怀里呢。", "factIds": [], "pauseAfterMs": 540},
+          {"displayText": "后来查了查，它那天领的差事，是替我拉椅子。", "ttsText": "后来查了查，它那天领的差事，是替我拉椅子。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 0, "storyThread": null, "memoryDelta": []
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "L17", "kind": "L", "daypart": "evening", "localMinute": 1049,
+        "targetSpeechMs": 32000, "maxHan": 135, "maxLines": 6, "greetingAllowed": false, "exactTimeAllowed": false,
+        "prevTrack": null, "nextTrack": {"id": "demo-paper", "title": "Paper Route", "artist": "Various Artists"},
+        "allowedFactIds": ["fr-type"], "safeIntroMs": 0,
+        "verifiedMusicFacts": [{"factId": "fr-type", "role": "next", "targetMusicEventId": "M17", "scopeKind": "recording", "fieldName": "instrument", "value": "打字机", "source": "fixture", "evidenceRef": "demo-paper:credits"}],
+        "editorialBrief": {"purpose": "detail", "reason": "台标后只可前报。英文名按原文，署名不代表进入时刻", "threadId": null, "requires": [], "canBack": false, "canPre": true, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "L17", "decision": "speak", "transition": "preannounce", "teaser": "名单上那件乐器",
+        "lines": [
+          {"displayText": "下一首是《Paper Route》。", "ttsText": "下一首是 Paper Route。", "factIds": [], "pauseAfterMs": 180},
+          {"displayText": "演奏名单上有一样东西，我还以为自己看串了行。", "ttsText": "演奏名单上有一样东西，我还以为自己看串了行。", "factIds": ["fr-type"], "pauseAfterMs": 250},
+          {"displayText": "打字机。", "ttsText": "打字机。", "factIds": ["fr-type"], "pauseAfterMs": 430},
+          {"displayText": "总算有件我也会的了。", "ttsText": "总算有件我也会的了。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 0, "storyThread": null, "memoryDelta": []
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "L18", "kind": "L", "daypart": "evening", "localMinute": 1122,
+        "targetSpeechMs": 32000, "maxHan": 135, "maxLines": 6, "greetingAllowed": false, "exactTimeAllowed": false,
+        "nextTrack": {"id": "demo-pair-a", "title": "A", "artist": ""}, "allowedFactIds": [], "safeIntroMs": 2100,
+        "editorialBrief": {"purpose": "curation", "reason": "后面两首反差明显，导播确认紧邻连放，谈一谈为什么这样选", "threadId": null, "requires": [], "canBack": false, "canPre": true, "pairVerified": true, "maxOverlapMs": 1200}
+      },
+      "expected": {"slots": [{
+        "slotId": "L18", "decision": "speak", "transition": "under_last_line", "teaser": "中间少了一首",
+        "lines": [
+          {"displayText": "我试过在这两首中间垫一首。", "ttsText": "我试过在这两首中间垫一首。", "factIds": [], "pauseAfterMs": 140},
+          {"displayText": "顺是顺了，可我费了半天劲才挑出来的那点落差，也没了。", "ttsText": "顺是顺了，可我费了半天劲才挑出来的那点落差，也没了。", "factIds": [], "pauseAfterMs": 340},
+          {"displayText": "还是挨着放吧。", "ttsText": "还是挨着放吧。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 800, "storyThread": null, "memoryDelta": []
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "L20", "kind": "L", "daypart": "night", "localMinute": 1213,
+        "targetSpeechMs": 30000, "maxHan": 125, "maxLines": 5, "greetingAllowed": false, "exactTimeAllowed": false,
+        "allowedFactIds": [], "safeIntroMs": 0, "openThreads": ["叮声来自袖扣碰杯沿，她承认误判。"],
+        "editorialBrief": {"purpose": "daily", "reason": "安静以后又主动碰了一下，不说破", "threadId": "ding", "beat": "close", "requires": ["L12"], "canBack": false, "canPre": false, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "L20", "decision": "speak", "transition": "clean", "teaser": "翻面",
+        "lines": [
+          {"displayText": "摘了右手那枚袖扣，清清静静地听完了一整面唱片。", "ttsText": "摘了右手那枚袖扣，清清静静地听完了一整面唱片。", "factIds": [], "pauseAfterMs": 410},
+          {"displayText": "翻面的时候，我拿起那枚扣子，在杯沿上轻轻碰了一下。", "ttsText": "翻面的时候，我拿起那枚扣子，在杯沿上轻轻碰了一下。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 0, "storyThread": "ding", "memoryDelta": ["她摘下袖扣听完整面唱片，翻面时主动重现了那声叮。"]
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "L22", "kind": "L", "daypart": "late_night", "localMinute": 1368,
+        "targetSpeechMs": 20000, "maxHan": 75, "maxLines": 3, "greetingAllowed": true, "exactTimeAllowed": false,
+        "allowedFactIds": [], "safeIntroMs": 0,
+        "editorialBrief": {"purpose": "hold", "reason": "进入深夜，整组音乐继续，不重复开场", "threadId": null, "requires": [], "canBack": false, "canPre": false, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "L22", "decision": "music_only", "transition": "clean", "teaser": "", "lines": [],
+        "requestedOverlapMs": 0, "storyThread": null, "memoryDelta": []
+      }]}
+    },
+    {
+      "spec": {
+        "slotId": "L23", "kind": "L", "daypart": "late_night", "localMinute": 1410,
+        "targetSpeechMs": 20000, "maxHan": 75, "maxLines": 3, "greetingAllowed": true, "exactTimeAllowed": true,
+        "allowedFactIds": [], "safeIntroMs": 0,
+        "editorialBrief": {"purpose": "bridge", "reason": "台标在后，不预告歌曲，也不抢报时", "threadId": null, "requires": [], "canBack": false, "canPre": false, "pairVerified": false, "maxOverlapMs": 0}
+      },
+      "expected": {"slots": [{
+        "slotId": "L23", "decision": "speak", "transition": "clean", "teaser": "留一盏",
+        "lines": [
+          {"displayText": "顶上那排灯关了。", "ttsText": "顶上那排灯关了。", "factIds": [], "pauseAfterMs": 220},
+          {"displayText": "桌上这盏先留着，我还想再听一会儿。", "ttsText": "桌上这盏先留着，我还想再听一会儿。", "factIds": [], "pauseAfterMs": 0}
+        ],
+        "requestedOverlapMs": 0, "storyThread": null, "memoryDelta": []
+      }]}
+    }
+  ]
+}

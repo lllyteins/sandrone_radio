@@ -221,9 +221,9 @@ def test_w1_4_successful_batch_persisted_and_reused_after_second_batch_crash(tmp
                         {
                             "slotId": sid,
                             "decision": "speak",
-                            "transition": "preannounce",
+                            "transition": "clean",
                             "teaser": f"teaser {sid}",
-                            "lines": [{"displayText": f"正常台词 {sid}。", "ttsText": f"正常台词 {sid}。", "factIds": [], "pauseAfterMs": 200}],
+                            "lines": [{"displayText": f"正常台词 {sid}。", "ttsText": f"正常台词 {sid}。", "factIds": [], "pauseAfterMs": 0}],
                             "requestedOverlapMs": 0,
                         }
                     ]
