@@ -186,44 +186,54 @@ def worker_tick(
         )
         if not job.already_completed:
             try:
-                snap_res = scan_library_snapshot(
-                    config.music_dir,
-                    config.db_path,
-                    root_id="default",
-                    auto_approve_pool=effective_pool if auto_expand_pool else None,
-                )
-                if snap_res.status.startswith("aborted_"):
-                    actions.append(f"scan_aborted_snapshot_preserved:{snap_res.status}")
-                    fail_job(
+                with LeaseRenewer(config.db_path, job, lease_seconds=300, interval_sec=30.0, on_heartbeat=_touch_heartbeat) as renewer:
+                    snap_res = scan_library_snapshot(
+                        config.music_dir,
                         config.db_path,
-                        job,
-                        f"scan_aborted:{snap_res.status}:{snap_res.error_reason or ''}",
+                        root_id="default",
+                        auto_approve_pool=effective_pool if auto_expand_pool else None,
                     )
-                    return {
-                        "nowLocal": now_dt.isoformat(),
-                        "targetDate": tomorrow,
-                        "revision": target_rev,
-                        "holidayTag": holiday_tag,
-                        "actions": actions,
-                    }
-                elif auto_expand_pool:
-                    add_all_playable_tracks_to_pool(config.db_path, effective_pool)
-                plan = generate_day_plan(
-                    config.db_path,
-                    config.channel_id,
-                    tomorrow,
-                    effective_pool,
-                    revision=target_rev,
-                    tz_name=config.timezone,
-                    holiday_tag=holiday_tag,
-                    strict_capacity=eff_strict_cap,
-                )
+                    if snap_res.status.startswith("aborted_"):
+                        actions.append(f"scan_aborted_snapshot_preserved:{snap_res.status}")
+                        fail_job(
+                            config.db_path,
+                            job,
+                            f"scan_aborted:{snap_res.status}:{snap_res.error_reason or ''}",
+                        )
+                        return {
+                            "nowLocal": now_dt.isoformat(),
+                            "targetDate": tomorrow,
+                            "revision": target_rev,
+                            "holidayTag": holiday_tag,
+                            "actions": actions,
+                        }
+                    elif auto_expand_pool:
+                        add_all_playable_tracks_to_pool(config.db_path, effective_pool)
+                    plan = generate_day_plan(
+                        config.db_path,
+                        config.channel_id,
+                        tomorrow,
+                        effective_pool,
+                        revision=target_rev,
+                        tz_name=config.timezone,
+                        holiday_tag=holiday_tag,
+                        strict_capacity=eff_strict_cap,
+                    )
+                    if renewer.lease_lost_error is not None:
+                        raise renewer.lease_lost_error
                 heartbeat_job(config.db_path, job)
                 _touch_heartbeat()
                 complete_job(config.db_path, job, {"events": plan.total_events, "holidayTag": holiday_tag})
                 actions.append(f"planned:{tomorrow}/{target_rev}:holiday={holiday_tag}")
             except LeaseLostError as exc:
                 actions.append(f"plan_lease_lost:{exc}")
+                return {
+                    "nowLocal": now_dt.isoformat(),
+                    "targetDate": tomorrow,
+                    "revision": target_rev,
+                    "holidayTag": holiday_tag,
+                    "actions": actions,
+                }
             except Exception as exc:
                 try:
                     fail_job(config.db_path, job, str(exc))
@@ -239,7 +249,10 @@ def worker_tick(
         )
         if not job.already_completed:
             try:
-                rep = generate_scripts_for_day_plan(config.db_path, tomorrow, target_rev)
+                with LeaseRenewer(config.db_path, job, lease_seconds=300, interval_sec=30.0, on_heartbeat=_touch_heartbeat) as renewer:
+                    rep = generate_scripts_for_day_plan(config.db_path, tomorrow, target_rev)
+                    if renewer.lease_lost_error is not None:
+                        raise renewer.lease_lost_error
                 heartbeat_job(config.db_path, job)
                 _touch_heartbeat()
                 if rep.blocked_by_failure_gate or rep.plan_status == "script_failed":
@@ -255,6 +268,13 @@ def worker_tick(
                     actions.append(f"scripted:{tomorrow}/{target_rev}")
             except LeaseLostError as exc:
                 actions.append(f"script_lease_lost:{exc}")
+                return {
+                    "nowLocal": now_dt.isoformat(),
+                    "targetDate": tomorrow,
+                    "revision": target_rev,
+                    "holidayTag": holiday_tag,
+                    "actions": actions,
+                }
             except Exception as exc:
                 try:
                     fail_job(config.db_path, job, str(exc))
@@ -339,6 +359,14 @@ def worker_tick(
                     actions.append(f"rendered:{tomorrow}/{target_rev}")
                 except LeaseLostError as exc:
                     actions.append(f"render_lease_lost:{exc}")
+                    # Immediately stop this tick on lease loss: NEVER continue into publish!
+                    return {
+                        "nowLocal": now_dt.isoformat(),
+                        "targetDate": tomorrow,
+                        "revision": target_rev,
+                        "holidayTag": holiday_tag,
+                        "actions": actions,
+                    }
                 except Exception as exc:
                     try:
                         fail_job(config.db_path, job, str(exc))
@@ -357,11 +385,28 @@ def worker_tick(
         if not job.already_completed:
             try:
                 _touch_heartbeat()
-                publish_revision(config, tomorrow, target_rev, mode="live", strict_production_qc=True)
+                with LeaseRenewer(config.db_path, job, lease_seconds=300, interval_sec=30.0, on_heartbeat=_touch_heartbeat) as renewer:
+                    publish_revision(
+                        config,
+                        tomorrow,
+                        target_rev,
+                        mode="live",
+                        strict_production_qc=True,
+                        lease_job=job,
+                    )
+                    if renewer.lease_lost_error is not None:
+                        raise renewer.lease_lost_error
                 complete_job(config.db_path, job, {"published": True})
                 actions.append(f"published:{tomorrow}/{target_rev}")
             except LeaseLostError as exc:
                 actions.append(f"publish_lease_lost:{exc}")
+                return {
+                    "nowLocal": now_dt.isoformat(),
+                    "targetDate": tomorrow,
+                    "revision": target_rev,
+                    "holidayTag": holiday_tag,
+                    "actions": actions,
+                }
             except Exception as exc:
                 try:
                     fail_job(config.db_path, job, str(exc))

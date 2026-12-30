@@ -15,27 +15,32 @@ class LeaseLostError(RuntimeError):
     """Raised when a worker attempts to heartbeat, complete, or fail a job whose lease was lost."""
 
 
-def verify_job_lease(db_path: Path, job: "JobRecord") -> None:
-    """Read-only fencing verification: raises LeaseLostError if owner or lease_epoch no longer matches."""
+def assert_job_lease_in_conn(conn, job: "JobRecord") -> None:
+    """In-transaction fencing assertion: raises LeaseLostError if owner, epoch, or expiry no longer valid."""
     now_iso = datetime.now(timezone.utc).isoformat()
+    row = conn.execute(
+        """
+        SELECT status, lease_owner, lease_epoch, lease_until
+        FROM jobs WHERE job_id = ?
+        """,
+        (job.job_id,),
+    ).fetchone()
+    if (
+        not row
+        or row["status"] != "running"
+        or row["lease_owner"] != job.lease_owner
+        or int(row["lease_epoch"] or 0) != int(job.lease_epoch)
+        or (row["lease_until"] is not None and str(row["lease_until"]) <= now_iso)
+    ):
+        raise LeaseLostError(
+            f"Lease lost for job {job.job_id} (owner={job.lease_owner}, epoch={job.lease_epoch})"
+        )
+
+
+def verify_job_lease(db_path: Path, job: "JobRecord") -> None:
+    """Read-only fencing verification: raises LeaseLostError if owner, epoch, or expiry no longer matches."""
     with db_session(db_path) as conn:
-        row = conn.execute(
-            """
-            SELECT status, lease_owner, lease_epoch, lease_until
-            FROM jobs WHERE job_id = ?
-            """,
-            (job.job_id,),
-        ).fetchone()
-        if (
-            not row
-            or row["status"] != "running"
-            or row["lease_owner"] != job.lease_owner
-            or int(row["lease_epoch"] or 0) != int(job.lease_epoch)
-            or (row["lease_until"] is not None and str(row["lease_until"]) <= now_iso)
-        ):
-            raise LeaseLostError(
-                f"Lease lost for job {job.job_id} (owner={job.lease_owner}, epoch={job.lease_epoch})"
-            )
+        assert_job_lease_in_conn(conn, job)
 
 
 class LeaseRenewer:
@@ -245,6 +250,7 @@ def heartbeat_job(
 ) -> None:
     jid, owner, epoch = _resolve_fencing(job_id, lease_owner, lease_epoch)
     now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
     lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
     with db_session(db_path) as conn:
         if owner is not None and epoch is not None:
@@ -253,12 +259,13 @@ def heartbeat_job(
                 UPDATE jobs
                 SET heartbeat_at = ?, lease_until = ?, updated_at = ?
                 WHERE job_id = ? AND status = 'running' AND lease_owner = ? AND lease_epoch = ?
+                  AND (lease_until IS NULL OR lease_until > ?)
                 """,
-                (now.isoformat(), lease_until, now.isoformat(), jid, owner, epoch),
+                (now_iso, lease_until, now_iso, jid, owner, epoch, now_iso),
             )
             if cur.rowcount != 1:
                 raise LeaseLostError(
-                    f"Cannot renew lease for {jid}: lease owned by another owner/epoch (expected {owner}@{epoch})"
+                    f"Cannot renew lease for {jid}: lease expired or owned by another owner/epoch (expected {owner}@{epoch})"
                 )
         else:
             cur = conn.execute(
@@ -267,7 +274,7 @@ def heartbeat_job(
                 SET heartbeat_at = ?, lease_until = ?, updated_at = ?
                 WHERE job_id = ? AND status = 'running' AND (lease_until IS NULL OR lease_until > ?)
                 """,
-                (now.isoformat(), lease_until, now.isoformat(), jid, now.isoformat()),
+                (now_iso, lease_until, now_iso, jid, now_iso),
             )
             if cur.rowcount != 1:
                 raise LeaseLostError(f"Cannot renew lease for {jid}: lease expired or not running")
@@ -331,8 +338,9 @@ def fail_job(
                 UPDATE jobs
                 SET status = 'failed', lease_until = NULL, error_message = ?, updated_at = ?
                 WHERE job_id = ? AND status = 'running' AND lease_owner = ? AND lease_epoch = ?
+                  AND (lease_until IS NULL OR lease_until > ?)
                 """,
-                (error_message[:500], now_iso, jid, owner, epoch),
+                (error_message[:500], now_iso, jid, owner, epoch, now_iso),
             )
         else:
             cur = conn.execute(
@@ -340,8 +348,9 @@ def fail_job(
                 UPDATE jobs
                 SET status = 'failed', lease_until = NULL, error_message = ?, updated_at = ?
                 WHERE job_id = ? AND status = 'running' AND lease_epoch = 1
+                  AND (lease_until IS NULL OR lease_until > ?)
                 """,
-                (error_message[:500], now_iso, jid),
+                (error_message[:500], now_iso, jid, now_iso),
             )
         if cur.rowcount != 1:
-            raise LeaseLostError(f"Refused stale fail_job for {jid}: lease was lost or superseded")
+            raise LeaseLostError(f"Refused stale fail_job for {jid}: lease was lost, expired, or superseded")
