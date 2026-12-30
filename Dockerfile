@@ -64,9 +64,11 @@ RUN pip install --no-cache-dir \
       "numpy>=2.0.0" \
       "scipy>=1.13.0" \
       "soundfile>=0.12.1"
+RUN pip install --no-cache-dir "keyrings.alt>=5.0.0"
 COPY tools/tts ./tools/tts
 ENV PYTHONPATH=/app \
-    HOME=/tts-home
+    HOME=/tts-home \
+    PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring
 RUN mkdir -p /tts-home /private-tts \
     && chown -R ${UID}:${GID} /tts-home /app/tools/tts
 USER ${UID}:${GID}
