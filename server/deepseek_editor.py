@@ -117,6 +117,7 @@ class DeepSeekConfig:
     timeout_sec: float = 45.0
     max_retries: int = 3
     max_batches: int = 80
+    max_requests: int = 120
     max_degraded_ratio: float = 0.5
 
 
@@ -441,6 +442,11 @@ class ScriptGenerationReport:
     total_lines: int
     retried_slots: int
     batches_count: int
+    plan_status: str = "scripted"
+    blocked_by_failure_gate: bool = False
+    api_requests_count: int = 0
+    reused_cached_batches: int = 0
+    failure_reasons: dict[str, list[str]] | None = None
 
 
 def _group_slots_without_crossing_daypart(
@@ -474,6 +480,8 @@ def generate_scripts_for_day_plan(
     revision: str,
     provider_fn: ProviderCallable | None = None,
     batch_size: int = 6,
+    max_requests: int | None = None,
+    only_failed_slots: bool = False,
 ) -> ScriptGenerationReport:
     """
     Generate & validate time-aware radio scripts using system_v2:
@@ -711,27 +719,83 @@ def generate_scripts_for_day_plan(
         recent_images: list[str] = []
         resolved: dict[str, dict[str, Any]] = {}
         batches_executed = 0
+        api_requests_count = 0
+        reused_cached_batches = 0
+        eff_max_requests = max_requests if max_requests is not None else cfg.max_requests
+
+        # Load persisted successful batch cache from day_plans.summary_json so retries/restarts NEVER re-pay!
+        plan_summary_doc = json.loads(plan["summary_json"] or "{}")
+        batch_cache: dict[str, dict[str, dict[str, Any]]] = dict(plan_summary_doc.get("editorialBatchCache") or {})
+
+        def _batch_cache_key(b_specs: list[dict[str, Any]]) -> str:
+            canon = [
+                {
+                    "slotId": s["slotId"],
+                    "daypart": s["daypart"],
+                    "prev": (s.get("prevTrack") or {}).get("id"),
+                    "next": (s.get("nextTrack") or {}).get("id"),
+                    "facts": s.get("allowedFactIds") or [],
+                }
+                for s in b_specs
+            ]
+            return hashlib.sha256(json.dumps(canon, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
+
+        def _persist_batch_cache() -> None:
+            plan_summary_doc["editorialBatchCache"] = batch_cache
+            conn.execute(
+                "UPDATE day_plans SET summary_json = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+                (json.dumps(plan_summary_doc, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), service_date, revision),
+            )
+            conn.commit()
 
         while queue:
-            if batches_executed >= cfg.max_batches:
-                for rem_batch in queue:
+            batch = queue.pop(0)
+            if not batch:
+                continue
+
+            bkey = _batch_cache_key(batch)
+            cached_batch = batch_cache.get(bkey)
+            if cached_batch and all(s["slotId"] in cached_batch for s in batch):
+                reused_cached_batches += 1
+                for s in batch:
+                    resolved[s["slotId"]] = cached_batch[s["slotId"]]
+                continue
+
+            if only_failed_slots and cached_batch:
+                rem_specs = [s for s in batch if s["slotId"] not in cached_batch]
+                for s in batch:
+                    if s["slotId"] in cached_batch:
+                        resolved[s["slotId"]] = cached_batch[s["slotId"]]
+                if not rem_specs:
+                    reused_cached_batches += 1
+                    continue
+                batch = rem_specs
+
+            if batches_executed >= cfg.max_batches or api_requests_count >= eff_max_requests:
+                for rem_batch in [batch] + queue:
                     for s in rem_batch:
+                        if s["slotId"] in resolved:
+                            continue
                         degraded += 1
-                        degraded_reasons[s["slotId"]] = [f"batch_budget_exceeded:{cfg.max_batches}"]
+                        degraded_reasons[s["slotId"]] = [
+                            f"request_budget_exceeded:requests={api_requests_count}/{eff_max_requests}"
+                        ]
                         resolved[s["slotId"]] = {
                             "slotId": s["slotId"],
                             "decision": "music_only",
                             "trackId": (s.get("nextTrack") or {}).get("id"),
                             "teaser": "留白给音乐。",
                             "lines": [],
-                            "direction": {"transition": "clean", "degradedFallback": True, "validationFailed": True},
+                            "direction": {
+                                "transition": "clean",
+                                "degradedFallback": True,
+                                "validationFailed": True,
+                                "failureReasons": degraded_reasons[s["slotId"]],
+                            },
                             "factIds": [],
                             "memory": "",
                         }
                 break
-            batch = queue.pop(0)
-            if not batch:
-                continue
             batches_executed += 1
 
             # Inject up-to-date continuity, openThreads, avoidOpenings, recentlyUsedImages per slot
@@ -756,6 +820,7 @@ def generate_scripts_for_day_plan(
                 "slots": enriched_batch,
             }
 
+            api_requests_count += 1
             raw, finish_reason = provider_fn(system_prompt, payload, None)
             if finish_reason == "length" and len(enriched_batch) > 1:
                 mid = len(enriched_batch) // 2
@@ -768,11 +833,15 @@ def generate_scripts_for_day_plan(
 
             failed_specs = [s for s in enriched_batch if s["slotId"] not in valid_map]
             if failed_specs:
-                retried_slots += len(failed_specs)
-                retry_payload = {**payload, "slots": failed_specs}
-                raw2, _ = provider_fn(system_prompt, retry_payload, err_map)
-                valid_map2, err_map2 = validate_batch_response(raw2, failed_specs)
-                resolved.update(valid_map2)
+                if api_requests_count < eff_max_requests:
+                    retried_slots += len(failed_specs)
+                    retry_payload = {**payload, "slots": failed_specs}
+                    api_requests_count += 1
+                    raw2, _ = provider_fn(system_prompt, retry_payload, err_map)
+                    valid_map2, err_map2 = validate_batch_response(raw2, failed_specs)
+                    resolved.update(valid_map2)
+                else:
+                    err_map2 = {s["slotId"]: [f"request_budget_exceeded:requests={api_requests_count}/{eff_max_requests}"] for s in failed_specs}
 
                 for s in failed_specs:
                     if s["slotId"] not in resolved:
@@ -794,6 +863,18 @@ def generate_scripts_for_day_plan(
                             "factIds": [],
                             "memory": "",
                         }
+
+            # Persist validated slots from this batch immediately so a later crash/exception never re-pays them!
+            batch_valid_only = {
+                s["slotId"]: resolved[s["slotId"]]
+                for s in enriched_batch
+                if not (resolved[s["slotId"]].get("direction") or {}).get("validationFailed")
+            }
+            if batch_valid_only:
+                entry = dict(batch_cache.get(bkey) or {})
+                entry.update(batch_valid_only)
+                batch_cache[bkey] = entry
+                _persist_batch_cache()
 
             for s in enriched_batch:
                 out = resolved[s["slotId"]]
@@ -921,7 +1002,7 @@ def generate_scripts_for_day_plan(
             )
         )
         next_plan_status = "script_failed" if exceeded_failure_gate else "scripted"
-        existing_summary = json.loads(plan["summary_json"] or "{}")
+        existing_summary = dict(plan_summary_doc)
         existing_summary["editorialReport"] = {
             "provider": cfg.provider,
             "model": cfg.model,
@@ -932,7 +1013,9 @@ def generate_scripts_for_day_plan(
             "degradedValidationFailures": degraded,
             "retriedSlots": retried_slots,
             "batchesExecuted": batches_executed,
-            "maxBatchesBudget": cfg.max_batches,
+            "apiRequestsCount": api_requests_count,
+            "maxRequestsBudget": eff_max_requests,
+            "reusedCachedBatches": reused_cached_batches,
             "blockedByFailureGate": exceeded_failure_gate,
             "failureReasons": degraded_reasons,
             "updatedAt": now_iso,
@@ -954,6 +1037,11 @@ def generate_scripts_for_day_plan(
         total_lines=total_lines,
         retried_slots=retried_slots,
         batches_count=batches_executed,
+        plan_status=next_plan_status,
+        blocked_by_failure_gate=exceeded_failure_gate,
+        api_requests_count=api_requests_count,
+        reused_cached_batches=reused_cached_batches,
+        failure_reasons=degraded_reasons,
     )
 
 

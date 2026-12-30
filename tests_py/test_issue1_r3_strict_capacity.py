@@ -97,7 +97,7 @@ def test_r3_strict_capacity_blocks_starved_late_night_daypart_and_reports_shortf
     finally:
         conn.close()
 
-    # Explicit opt-in allow_recording_repeat=True still allows bounded demo/small-pool scheduling
+    # Explicit opt-in allow_unbounded_demo_repeat=True still allows demo/small-pool scheduling
     plan = generate_day_plan(
         db_path,
         "CH0713",
@@ -107,6 +107,7 @@ def test_r3_strict_capacity_blocks_starved_late_night_daypart_and_reports_shortf
         speech_budget_sec=0,
         strict_capacity=True,
         allow_recording_repeat=True,
+        allow_unbounded_demo_repeat=True,
     )
     assert plan.music_events > 0
 

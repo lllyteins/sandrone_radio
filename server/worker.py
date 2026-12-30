@@ -242,8 +242,17 @@ def worker_tick(
                 rep = generate_scripts_for_day_plan(config.db_path, tomorrow, target_rev)
                 heartbeat_job(config.db_path, job)
                 _touch_heartbeat()
-                complete_job(config.db_path, job, {"lines": rep.total_lines})
-                actions.append(f"scripted:{tomorrow}/{target_rev}")
+                if rep.blocked_by_failure_gate or rep.plan_status == "script_failed":
+                    err_msg = f"editorial_failure_gate:degraded={rep.degraded_to_music_only}/total={rep.total_slots}"
+                    fail_job(config.db_path, job, err_msg)
+                    actions.append(f"script_failed:{tomorrow}/{target_rev}:{err_msg}")
+                else:
+                    complete_job(
+                        config.db_path,
+                        job,
+                        {"lines": rep.total_lines, "apiRequests": rep.api_requests_count},
+                    )
+                    actions.append(f"scripted:{tomorrow}/{target_rev}")
             except LeaseLostError as exc:
                 actions.append(f"script_lease_lost:{exc}")
             except Exception as exc:
