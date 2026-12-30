@@ -687,7 +687,13 @@ def render_plan_streaming_m4a(
             active_events.append(ev)
 
         # Rebalance compiled 48kHz timeline to exact target service-day duration for production renders
-        line_gap_samples = int(0.320 * SAMPLE_RATE_48K)
+        def _line_pause_samples(line_row: dict[str, Any], is_last: bool) -> int:
+            if is_last:
+                return 0
+            raw_pms = line_row.get("pause_after_ms")
+            pms = 320 if raw_pms is None else max(0, min(10000, int(raw_pms)))
+            return (pms * SAMPLE_RATE_48K) // 1000
+
         if not is_audition:
             _, _, day_target_samples = compute_service_day_bounds(service_date, plan["timezone"])
             target_day_samples = int(plan["total_duration_samples_48k"]) if allow_short_test else day_target_samples
@@ -711,8 +717,7 @@ def render_plan_streaming_m4a(
                             wp = (config.state_dir / ln["wav_rel_path"]) if ln.get("wav_rel_path") else None
                             if wp and wp.is_file():
                                 sp_s += len(_decode_full_pcm_s16le_48k_stereo(wp)) // 4
-                            if li < len(el) - 1:
-                                sp_s += line_gap_samples
+                            sp_s += _line_pause_samples(ln, li == len(el) - 1)
                         est += sp_s
                         nxt = ev_list[j + 1] if (j + 1) < len(ev_list) else None
                         if nxt and nxt["kind"] == "M":
@@ -990,9 +995,10 @@ def render_plan_streaming_m4a(
                     )
                     speech_chunks.append(line_pcm)
                     written_samples += line_samples
-                    if l_i < len(ev_lines) - 1:
-                        speech_chunks.append(bytes(line_gap_samples * 4))
-                        written_samples += line_gap_samples
+                    pause_s = _line_pause_samples(line, l_i == len(ev_lines) - 1)
+                    if pause_s > 0:
+                        speech_chunks.append(bytes(pause_s * 4))
+                        written_samples += pause_s
 
                 full_speech_pcm = b"".join(speech_chunks)
                 speech_samples = len(full_speech_pcm) // 4

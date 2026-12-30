@@ -151,7 +151,7 @@ def test_iter06_system_v2_time_aware_batches_facts_and_preserve_voiced_on_rerun(
     def inspecting_provider(sys_prompt, payload, retry_fb):
         from server.deepseek_editor import fixture_provider_call
 
-        assert "你过的是一整天" in sys_prompt
+        assert ("你过的是一整天" in sys_prompt or "你在过自己的一天" in sys_prompt)
         dayparts = {s["daypart"] for s in payload["slots"]}
         assert len(dayparts) == 1, f"Batch crossed dayparts: {dayparts}"
         for s in payload["slots"]:
@@ -169,7 +169,7 @@ def test_iter06_system_v2_time_aware_batches_facts_and_preserve_voiced_on_rerun(
         return fixture_provider_call(sys_prompt, payload, retry_fb)
 
     rep = generate_scripts_for_day_plan(cfg.db_path, "2026-12-29", "r001", provider_fn=inspecting_provider)
-    assert rep.prompt_version in ("system_v2", "system_v3")
+    assert rep.prompt_version in ("system_v2", "system_v3", "system_v4")
     assert rep.total_lines > 10
     assert len(seen_batches) >= 3
     assert any(len(b["avoidOpenings"]) > 0 for b in seen_batches[1:])

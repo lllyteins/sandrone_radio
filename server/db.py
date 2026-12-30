@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS plan_lines (
     take_id TEXT,
     voice_version TEXT,
     duration_ms INTEGER,
+    pause_after_ms INTEGER NOT NULL DEFAULT 320,
     start_sample INTEGER,
     end_sample INTEGER,
     publishable INTEGER NOT NULL DEFAULT 0,
@@ -417,6 +418,7 @@ def init_db(db_path: Path) -> None:
         conn.executescript(SCHEMA_SQL)
         _ensure_column(conn, "plan_events", "budget_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "plan_events", "recording_version_id", "TEXT")
+        _ensure_column(conn, "plan_lines", "pause_after_ms", "INTEGER NOT NULL DEFAULT 320")
         _ensure_column(conn, "day_plans", "library_snapshot_id", "TEXT")
         _ensure_column(conn, "day_plans", "pool_snapshot_id", "TEXT")
         _ensure_column(conn, "day_plans", "facts_version", "TEXT")
