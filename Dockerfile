@@ -53,3 +53,37 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8713/healthz || exit 1
 
 CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8713"]
+
+# Stage 3: Isolated owner-side TTS runner (Colab CLI + Drive OAuth + private_batch.py)
+# Never inherits the Web :8713 healthcheck; credentials stay strictly on NAS volume.
+FROM runtime AS tts-runner
+USER root
+RUN pip install --no-cache-dir \
+      "google-colab-cli==0.8.1" \
+      "google-auth>=2.29.0" \
+      "numpy>=2.0.0" \
+      "scipy>=1.13.0" \
+      "soundfile>=0.12.1"
+COPY tools/tts ./tools/tts
+ENV PYTHONPATH=/app \
+    HOME=/tts-home
+RUN mkdir -p /tts-home /private-tts \
+    && chown -R ${UID}:${GID} /tts-home /app/tools/tts
+USER ${UID}:${GID}
+HEALTHCHECK NONE
+CMD ["sleep", "infinity"]
+
+# Stage 4: Isolated non-root Node sidecar for @music163/ncm-cli@0.1.7 metadata sync
+FROM node:24.15.0-slim AS ncm-cli
+ARG UID=1000
+ARG GID=1000
+RUN npm install -g @music163/ncm-cli@0.1.7 \
+    && groupadd -f -g ${GID} ncm \
+    && id -u ${UID} >/dev/null 2>&1 || useradd -m -u ${UID} -g ${GID} -s /bin/sh ncm \
+    && mkdir -p /ncm-home /exchange \
+    && chown -R ${UID}:${GID} /ncm-home /exchange
+ENV HOME=/ncm-home
+WORKDIR /exchange
+USER ${UID}:${GID}
+HEALTHCHECK NONE
+CMD ["sleep", "infinity"]

@@ -32,8 +32,8 @@
 | **W2-2（P0）** | `revoke_tts_review` 跨日级联失效（`validated`/`rendering`/`ready`）+ 成品冻结审批依赖 + `publish_revision` 切指针前二次复核 + 撤销后重审不卡死 | ✅ | ✅ | ⏳ |
 | **W3-1（P0）** | 渲染切换同短事务验租（含 `lease_until > now` 与 `rowcount==1`）、失租立即中止 tick、发布校验租约、staging/installed/ready 三阶段恢复（修 rename 后 COMMIT 失败死卡） | ✅ | ✅ | ⏳ |
 | **W3-2（P1）** | `heartbeat_job`/`complete_job`/`fail_job` 增加有效期校验（禁止过期租约复活）+ `LeaseRenewer` 覆盖扫描/编剧/发布 QC | ✅ | ✅ | ⏳ |
-| **W4-1（P1）** | 独立 `tts-runner` / `ncm-cli` Docker target（预装依赖、去除 Web `:8713/healthz`、明确 `PYTHONPATH` 与只读私有 profile 挂载）+ Han960 provider 配置/缓存键接口预留 | ⏳ | ⏳ | ⏳ |
-| **W4-2（收口）** | 全量后端 + 前端 + TTS 回归与文档回填（供 Issue #1 逐项复验） | ⏳ | ⏳ | ⏳ |
+| **W4-1（P1）** | 独立 `tts-runner` / `ncm-cli` Docker target（预装依赖、去除 Web `:8713/healthz`、明确 `PYTHONPATH` 与只读私有 profile 挂载）+ Han960 provider 配置/缓存键接口预留 | ✅ | ✅（静态+单测；容器实跑待 NAS） | ⏳ |
+| **W4-2（收口）** | 全量后端 + 前端 + TTS 回归与文档回填（供 Issue #1 逐项复验） | ✅ | ✅ | ⏳ |
 
 ---
 
