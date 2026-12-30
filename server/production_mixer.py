@@ -544,23 +544,34 @@ def render_plan_streaming_m4a(
         target_parent.mkdir(parents=True, exist_ok=True)
         target_dir = target_parent / revision
         if target_dir.exists():
-            if prev_status == "rendering":
+            # Three-stage crash recovery (staging -> installed_pending_ready -> ready):
+            # If target_dir was already installed by a prior attempt whose DB 'ready' commit failed or crashed,
+            # verify artifact integrity + input_hash + voice approvals and complete registration without re-encoding.
+            if prev_status in ("rendering", "validated"):
                 try:
                     mf = _verify_broadcast_artifact(
                         target_dir,
                         expected_service_date=service_date,
                         expected_revision=revision,
-                        strict_production_qc=False,
+                        strict_production_qc=not allow_short_test,
                         tz_name=config.timezone,
                     )
-                    if lease_job is not None:
-                        from .jobs import verify_job_lease
-                        verify_job_lease(config.db_path, lease_job)
+                    mf_ih = mf.get("planInputHash")
+                    if mf_ih is not None and mf_ih != plan["input_hash"]:
+                        raise PreflightBlockedError(
+                            [f"Installed artifact planInputHash {mf_ih} != current plan {plan['input_hash']}"]
+                        )
                     with db_session(config.db_path) as conn:
-                        conn.execute(
-                            "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ? AND status = 'rendering'",
+                        if lease_job is not None:
+                            from .jobs import assert_job_lease_in_conn
+                            assert_job_lease_in_conn(conn, lease_job)
+                        cur = conn.execute(
+                            "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ? AND status IN ('rendering', 'validated')",
                             (datetime.now(timezone.utc).isoformat(), service_date, revision),
                         )
+                        if cur.rowcount != 1:
+                            from .jobs import LeaseLostError
+                            raise LeaseLostError(f"Could not commit recovered ready status for {service_date}/{revision}")
                     rm = mf.get("renderMetrics") or {}
                     return RenderPlanResult(
                         service_date=service_date,
@@ -583,7 +594,12 @@ def render_plan_streaming_m4a(
                         raise FileExistsError(
                             f"Immutable published revision already exists at {target_dir}"
                         )
-                    shutil.rmtree(target_dir)
+                    if prev_status == "rendering":
+                        shutil.rmtree(target_dir)
+                    else:
+                        raise FileExistsError(
+                            f"Unverified existing revision at {target_dir}; refusing to overwrite"
+                        )
             else:
                 raise FileExistsError(
                     f"Immutable revision already exists at {target_dir}; allocate a new revision ID"
@@ -605,6 +621,7 @@ def render_plan_streaming_m4a(
             )
 
     proc: subprocess.Popen[bytes] | None = None
+    renamed_to_target = False
     try:
         if staging_dir.exists():
             shutil.rmtree(staging_dir)
@@ -1067,6 +1084,7 @@ def render_plan_streaming_m4a(
                     "channelId": config.channel_id,
                     "serviceDate": service_date,
                     "revision": revision,
+                    "planInputHash": plan["input_hash"],
                     "mode": "audition" if is_audition else "live",
                     "broadcastTier": effective_tier,
                     "timezone": config.timezone,
@@ -1101,19 +1119,28 @@ def render_plan_streaming_m4a(
             encoding="utf-8",
         )
 
-        # Verify lease owner + epoch immediately BEFORE atomic directory rename & DB commit!
+        # Verify lease owner + epoch + expiry immediately BEFORE atomic directory rename!
         if lease_job is not None:
             from .jobs import verify_job_lease
             verify_job_lease(config.db_path, lease_job)
 
         staging_dir.rename(target_dir)
+        renamed_to_target = True
 
         if not is_audition:
             with db_session(config.db_path) as conn:
-                conn.execute(
+                if lease_job is not None:
+                    from .jobs import assert_job_lease_in_conn
+                    assert_job_lease_in_conn(conn, lease_job)
+                cur = conn.execute(
                     "UPDATE day_plans SET status = 'ready', updated_at = ? WHERE service_date = ? AND revision = ? AND status = 'rendering'",
                     (datetime.now(timezone.utc).isoformat(), service_date, revision),
                 )
+                if cur.rowcount != 1:
+                    from .jobs import LeaseLostError
+                    raise LeaseLostError(
+                        f"Refused ready commit for {service_date}/{revision}: status was concurrently modified"
+                    )
     except Exception as exc:
         from .jobs import LeaseLostError, verify_job_lease
 
@@ -1123,8 +1150,12 @@ def render_plan_streaming_m4a(
                 proc.wait(timeout=5)
             except Exception:
                 pass
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        if not is_audition and not isinstance(exc, LeaseLostError):
+        # Only remove THIS run's own staging directory (never target_dir once renamed!)
+        if not renamed_to_target:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        # If rename ALREADY succeeded and only DB commit failed, keep status='rendering'
+        # so the next recovery attempt reconciles the installed target_dir instead of hitting FileExistsError!
+        if not is_audition and not renamed_to_target and not isinstance(exc, LeaseLostError):
             can_rollback = True
             if lease_job is not None:
                 try:
@@ -1251,6 +1282,7 @@ def publish_revision(
     revision: str,
     mode: str = "live",
     strict_production_qc: bool = True,
+    lease_job: Any | None = None,
 ) -> dict[str, Any]:
     """
     Independently verify ready status, all 3 checksums, 48kHz stereo format, full-day duration,
@@ -1312,6 +1344,9 @@ def publish_revision(
     now_iso = datetime.now(timezone.utc).isoformat()
 
     with db_session(config.db_path) as conn:
+        if lease_job is not None:
+            from .jobs import assert_job_lease_in_conn
+            assert_job_lease_in_conn(conn, lease_job)
         prev = conn.execute(
             "SELECT * FROM published_days WHERE service_date = ?",
             (service_date,),
@@ -1417,6 +1452,9 @@ def rollback_service_date(
     """Atomically roll back published_days after verifying full production QC of prior revision."""
     init_db(config.db_path)
     with db_session(config.db_path) as conn:
+        if lease_job is not None:
+            from .jobs import assert_job_lease_in_conn
+            assert_job_lease_in_conn(conn, lease_job)
         prev = conn.execute(
             """
             SELECT * FROM published_history
