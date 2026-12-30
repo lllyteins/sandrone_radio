@@ -1,0 +1,6 @@
+{
+  "device": "Tesla T4",
+  "compute_dtype": "torch.float16",
+  "confirmation": {"batch": 64, "shrink": 16},
+  "chosen_decode": [4, 1000]
+}
