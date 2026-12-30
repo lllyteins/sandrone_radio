@@ -78,17 +78,23 @@ services:
   # Optional isolated Node sidecar for @music163/ncm-cli@0.1.7 metadata login & sync (NEVER mounted into radio-web)
   ncm-cli:
     profiles: ["ncm"]
-    image: node:24.15.0-slim
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: ncm-cli
+      args:
+        UID: "${RADIO_UID:-1000}"
+        GID: "${RADIO_GID:-1000}"
     container_name: sandrone-radio-ncm
     user: "${RADIO_UID:-1000}:${RADIO_GID:-1000}"
     working_dir: /exchange
     environment:
       HOME: "/ncm-home"
-      NPM_CONFIG_PREFIX: "/ncm-home/.npm-global"
-      PATH: "/ncm-home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     volumes:
       - ${RADIO_HOST_NCM_HOME:-./runtime/ncm-home}:/ncm-home
       - ${RADIO_HOST_EXCHANGE:-./runtime/exchange}:/exchange
+    healthcheck:
+      disable: true
     command: ["sleep", "infinity"]
 
   # Optional isolated TTS runner for Colab CLI + Drive OAuth + tools/tts/private_batch.py (credentials stay on NAS only)
@@ -97,18 +103,25 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: tts-runner
+      args:
+        UID: "${RADIO_UID:-1000}"
+        GID: "${RADIO_GID:-1000}"
     container_name: sandrone-radio-tts-runner
     user: "${RADIO_UID:-1000}:${RADIO_GID:-1000}"
     working_dir: /app
     environment:
       TZ: "Asia/Shanghai"
       HOME: "/tts-home"
+      PYTHONPATH: "/app"
       RADIO_STATE_DIR: "/state"
       RADIO_EXCHANGE_DIR: "/exchange"
       RADIO_DRIVE_CREDENTIALS: "/tts-home/drive_credentials.json"
     volumes:
-      - ./tools/tts:/app/tools/tts:ro
       - ${RADIO_HOST_STATE:-./runtime/state}:/state
       - ${RADIO_HOST_EXCHANGE:-./runtime/exchange}:/exchange
       - ${RADIO_HOST_TTS_HOME:-./runtime/tts-home}:/tts-home
+      - ${RADIO_HOST_PRIVATE_TTS:-./runtime/private-tts}:/private-tts:ro
+    healthcheck:
+      disable: true
     command: ["sleep", "infinity"]

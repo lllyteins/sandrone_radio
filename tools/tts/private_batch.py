@@ -29,6 +29,36 @@ SETTINGS = dict(model=batch.CKPT["1.7B-Base"], language="Chinese", streaming=Fal
                 temperature=.78, topK=40, topP=.96, repetitionPenalty=1.06)
 
 
+def resolve_model_settings(profile):
+    """
+    Build deterministic model_settings for cache-key isolation.
+    - Legacy/default 1.7B profiles keep SETTINGS unchanged.
+    - Han960 W8 profiles (provider == 'han960-w8') bind distinct weightsSha256,
+      inferenceVersion, tokenizerMapVersion, and T4 sampling/schedule params
+      so Han960 takes NEVER collide with 1.7B cache keys.
+    """
+    prov = str(profile.get("provider") or "qwen-1.7b").strip().lower()
+    if prov == "han960-w8":
+        weights_sha = str(profile.get("weightsSha256") or "").strip().lower()
+        require(bool(re.fullmatch(r"[0-9a-f]{64}", weights_sha)), "han960-w8 requires 64-hex weightsSha256")
+        return dict(
+            provider="han960-w8",
+            model=str(profile.get("model") or "Qwen3-TTS-12Hz-0.6B-Base-Han960-W8"),
+            weightsSha256=weights_sha,
+            inferenceVersion=str(profile.get("inferenceVersion") or "han960-t4-fp16-scaled-v1"),
+            tokenizerMapVersion=str(profile.get("tokenizerMapVersion") or "han960-vocab-16200-v1"),
+            language="Chinese",
+            streaming=False,
+            backboneSchedule=str(profile.get("backboneSchedule") or "64->16"),
+            vocoderBudget=str(profile.get("vocoderBudget") or "4/1000"),
+            temperature=float(profile.get("temperature", 0.8)),
+            topK=int(profile.get("topK", 50)),
+            topP=float(profile.get("topP", 0.95)),
+            repetitionPenalty=float(profile.get("repetitionPenalty", 1.05)),
+        )
+    return dict(SETTINGS)
+
+
 def read(path):
     return json.loads(path.read_bytes())
 

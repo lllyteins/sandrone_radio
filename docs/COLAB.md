@@ -93,3 +93,14 @@ python tools/tts/nas_batch.py receive /exchange/runs/<RUN_ID>
   - 宿主异常退出后，独立巡检器可用一次性命令 `tts expire --run "$RUN"` 仅停止超过 95 分钟的同名遗留会话（严禁 `stop --all`）。
   - 审批撤销统一经 [`revoke_tts_review`](../server/tts_exchange.py) 写入 `tts_review_revocations`，将对应 `voice_takes` 与 `plan_lines` 置为不可播并将未发布日版退回 `awaiting_voice`。
 
+---
+
+## 5. Han960 W8 单卡 T4 日批实测基线与无交互提交规划（2026-12-30）
+
+> **状态标注**：以下数据来自 2026-12-30 Colab T4 独立日批实测（见 Issue #1 Comment #6）；`render.py` 与私有权重包尚未合入主分支，当前仅在 `private_batch.py` 预留了 `resolve_model_settings()` 独立缓存键隔离（与旧 1.7B 严格隔离）。
+
+- **T4 日批实测（256 句独立合成稿）**：成音 `2,386.16 s`（39 分 46 秒），脚本全流程耗时 `78.85 s`（启动/校验/加载/捕图 `11.35 s` + 主干 `37.82 s` + 声码器 `27.72 s` + 写盘 `1.96 s`），热推 `35.35×`、含冷启 `30.26×`，显存峰值 `6.31 GiB`。推荐固定主干 `64 → 16`、声码器 `4 / 1000 帧`。
+- **必须保留的 T4 FP16 数值修正**：残差预测器第 3 层（索引 2）仅改运行时推理副本（`up_proj / 32`、残差流 `/ 8`、`RMSNorm eps / 64`，合并后 `down_proj × 4`），不裁剪激活、不改写 W8 归档文件；主干与残差须分别检查有限性与余弦阈值（`> 0.98`）。
+- **无交互提交架构红线**：Colab T4 上 `drive.mount()` 无法保证无人值守（新运行时会触发 `ValueError: mount failed`）。生产链路须由 NAS 侧 `tts-runner` 容器持有凭据与私有归档缓存，经单实例锁 → `colab` CLI 申请具名 T4 → 传输脚本/固定 SHA 归档/文稿 → 执行推理 → 取回校验 → `finally` 停止具名实例；所有回包维持 `publishable=false`，仍须本机人工听审与审批。
+- **独立工具容器验收**：通过 `docker compose --profile tts build tts-runner` 构建独立 `tts-runner` 目标（预装 `google-colab-cli==0.8.1`、`google-auth`、`numpy`/`scipy`/`soundfile`，移除 Web `:8713` 健康检查），先无登录验 `colab --help`、`python -c "import google.oauth2"` 与 `private_batch.py --help`，再单独完成 OAuth 授权。
+
