@@ -225,6 +225,9 @@ def generate_day_plan(
     holiday_tag: str | None = None,
     strict_capacity: bool = False,
     allow_recording_repeat: bool = False,
+    max_repeats_per_recording: int = 2,
+    min_repeat_gap_sec: int = 4 * 3600,
+    allow_unbounded_demo_repeat: bool = False,
 ) -> DayPlanResult:
     """
     Deterministically schedule a full local service day across 7 dayparts.
@@ -602,34 +605,68 @@ def generate_day_plan(
             cursor_samples = target_samples
 
         # Post-schedule hard constraint verification in strict mode (before persisting anything!)
-        if strict_capacity and not allow_recording_repeat:
-            rec_relaxations = [
-                r
-                for r in relaxations
-                if r.get("reason") in ("relax_recording_cooldown", "relax_holiday_and_all_cooldowns")
-            ]
-            rec_counts: dict[str, int] = {}
-            repeat_dayparts: set[str] = set()
-            for ev in events:
-                if ev["kind"] == "M" and ev.get("track_id"):
-                    tid = str(ev["track_id"])
-                    rec_counts[tid] = rec_counts.get(tid, 0) + 1
-                    if rec_counts[tid] > 1:
-                        repeat_dayparts.add(str(ev["daypart"]))
-            if rec_relaxations or repeat_dayparts:
-                cap_report = analyze_pool_capacity(
-                    db_path,
-                    pool_id,
-                    day_duration_sec=target_samples // SAMPLE_RATE_48K,
-                    speech_budget_sec=speech_budget_sec,
-                )
-                cap_report["strictFeasible"] = False
-                cap_report["recordingRelaxationCount"] = len(rec_relaxations)
-                cap_report["repeatedDayparts"] = sorted(repeat_dayparts)
-                cap_report["reasons"] = list(cap_report["reasons"]) + [
-                    f"recording_cooldown_violated:count={len(rec_relaxations)}:dayparts={','.join(sorted(repeat_dayparts))}"
+        if strict_capacity and not allow_unbounded_demo_repeat:
+            if not allow_recording_repeat:
+                rec_relaxations = [
+                    r
+                    for r in relaxations
+                    if r.get("reason") in ("relax_recording_cooldown", "relax_holiday_and_all_cooldowns")
                 ]
-                raise InsufficientPoolCapacityError(cap_report)
+                rec_counts: dict[str, int] = {}
+                repeat_dayparts: set[str] = set()
+                for ev in events:
+                    if ev["kind"] == "M" and ev.get("track_id"):
+                        tid = str(ev["track_id"])
+                        rec_counts[tid] = rec_counts.get(tid, 0) + 1
+                        if rec_counts[tid] > 1:
+                            repeat_dayparts.add(str(ev["daypart"]))
+                if rec_relaxations or repeat_dayparts:
+                    cap_report = analyze_pool_capacity(
+                        db_path,
+                        pool_id,
+                        day_duration_sec=target_samples // SAMPLE_RATE_48K,
+                        speech_budget_sec=speech_budget_sec,
+                    )
+                    cap_report["strictFeasible"] = False
+                    cap_report["recordingRelaxationCount"] = len(rec_relaxations)
+                    cap_report["repeatedDayparts"] = sorted(repeat_dayparts)
+                    cap_report["reasons"] = list(cap_report["reasons"]) + [
+                        f"recording_cooldown_violated:count={len(rec_relaxations)}:dayparts={','.join(sorted(repeat_dayparts))}"
+                    ]
+                    raise InsufficientPoolCapacityError(cap_report)
+            else:
+                # Bounded repeat guard: enforce max_repeats_per_recording & min_repeat_gap_sec
+                rec_times: dict[str, list[int]] = {}
+                over_limit: list[str] = []
+                gap_violations: list[str] = []
+                min_gap_samples = int(min_repeat_gap_sec) * SAMPLE_RATE_48K
+                for ev in events:
+                    if ev["kind"] == "M" and ev.get("track_id"):
+                        tid = str(ev["track_id"])
+                        ts_list = rec_times.setdefault(tid, [])
+                        if ts_list and (int(ev["start_sample"]) - ts_list[-1]) < min_gap_samples:
+                            gap_violations.append(tid)
+                        ts_list.append(int(ev["start_sample"]))
+                        if len(ts_list) > max_repeats_per_recording:
+                            over_limit.append(tid)
+                if over_limit or gap_violations:
+                    cap_report = analyze_pool_capacity(
+                        db_path,
+                        pool_id,
+                        day_duration_sec=target_samples // SAMPLE_RATE_48K,
+                        speech_budget_sec=speech_budget_sec,
+                    )
+                    cap_report["strictFeasible"] = False
+                    cap_report["boundedRepeatViolations"] = {
+                        "maxRepeatsAllowed": max_repeats_per_recording,
+                        "minRepeatGapSec": min_repeat_gap_sec,
+                        "overRepeatCount": len(set(over_limit)),
+                        "gapViolationCount": len(set(gap_violations)),
+                    }
+                    cap_report["reasons"] = list(cap_report["reasons"]) + [
+                        f"bounded_repeat_exceeded:max={max_repeats_per_recording}:over={len(set(over_limit))}:gap={len(set(gap_violations))}"
+                    ]
+                    raise InsufficientPoolCapacityError(cap_report)
 
         existing_plan = conn.execute(
             "SELECT * FROM day_plans WHERE service_date = ? AND revision = ?",
@@ -776,11 +813,13 @@ def analyze_pool_capacity(
     restricted_dayparts: list[str] = []
     all_dayparts = ["dawn", "morning", "noon", "afternoon", "evening", "night", "late_night"]
     music_ratio = (target_music_sec / day_duration_sec) if day_duration_sec > 0 else 1.0
+    dp_required_list: list[float] = []
     for dp in all_dayparts:
         dp_tracks = [t for t in unique_tracks if _daypart_matches(t["allowed_dayparts"], dp)]
         dp_sec = sum(int(t["duration_samples_48k"]) for t in dp_tracks) / SAMPLE_RATE_48K
         dp_window_sec = DAYPART_DURATION_SEC[dp] * (day_duration_sec / 86400.0)
         dp_required_sec = max(0.0, dp_window_sec * music_ratio - (dp_window_sec / 3600.0) * 6.0)
+        dp_required_list.append(dp_required_sec)
         dp_shortfall = max(0.0, dp_required_sec - dp_sec)
         daypart_coverage[dp] = {
             "trackCount": len(dp_tracks),
@@ -792,6 +831,41 @@ def analyze_pool_capacity(
             restricted_dayparts.append(dp)
             daypart_shortfalls[dp] = round(dp_shortfall, 1)
 
+    # Hall's Marriage Theorem check across all 127 non-empty subsets of the 7 dayparts:
+    # prevents double-counting shared recordings across multiple dayparts!
+    track_masks: list[tuple[float, int]] = []
+    for t in unique_tracks:
+        t_mask = 0
+        for idx_dp, dp in enumerate(all_dayparts):
+            if _daypart_matches(t["allowed_dayparts"], dp):
+                t_mask |= 1 << idx_dp
+        track_masks.append((int(t["duration_samples_48k"]) / SAMPLE_RATE_48K, t_mask))
+
+    bottleneck_subset: list[str] = []
+    max_subset_shortfall = 0.0
+    subset_shortfalls: list[dict[str, Any]] = []
+    for mask in range(1, 1 << len(all_dayparts)):
+        sub_req = sum(dp_required_list[i] for i in range(len(all_dayparts)) if mask & (1 << i))
+        sub_avail = sum(dur for dur, tm in track_masks if (tm & mask) != 0)
+        sub_short = max(0.0, sub_req - sub_avail)
+        if sub_short > 0.0:
+            sub_names = [all_dayparts[i] for i in range(len(all_dayparts)) if mask & (1 << i)]
+            if sub_short > max_subset_shortfall:
+                max_subset_shortfall = sub_short
+                bottleneck_subset = sub_names
+            if len(sub_names) > 1:
+                subset_shortfalls.append(
+                    {
+                        "dayparts": sub_names,
+                        "requiredSec": round(sub_req, 1),
+                        "availableSec": round(sub_avail, 1),
+                        "shortfallSec": round(sub_short, 1),
+                    }
+                )
+    subset_shortfalls.sort(key=lambda x: -x["shortfallSec"])
+
+    effective_shortfall = max(shortfall_sec, max_subset_shortfall)
+
     reasons: list[str] = []
     if len(unique_tracks) == 0:
         reasons.append("empty_pool_no_playable_tracks")
@@ -800,23 +874,34 @@ def analyze_pool_capacity(
     if restricted_dayparts:
         detail = ",".join(f"{dp}(-{int(round(daypart_shortfalls[dp]))}s)" for dp in restricted_dayparts)
         reasons.append(f"restricted_dayparts:{detail}")
+    if max_subset_shortfall > 0 and len(bottleneck_subset) > 1:
+        reasons.append(f"subset_shortfall:{'+'.join(bottleneck_subset)}(-{int(round(max_subset_shortfall))}s)")
 
-    strict_feasible = len(unique_tracks) > 0 and shortfall_sec == 0 and not restricted_dayparts
+    strict_feasible = (
+        len(unique_tracks) > 0
+        and shortfall_sec == 0
+        and not restricted_dayparts
+        and max_subset_shortfall == 0.0
+    )
     avg_track_sec = (unique_playable_sec / len(unique_tracks)) if unique_tracks else 240.0
-    recommended_additional_tracks = int(round(shortfall_sec / max(60.0, avg_track_sec))) if shortfall_sec > 0 else 0
+    recommended_additional_tracks = (
+        int(round(effective_shortfall / max(60.0, avg_track_sec))) if effective_shortfall > 0 else 0
+    )
 
     return {
         "poolId": pool_id,
         "uniquePlayableTracks": len(unique_tracks),
         "uniquePlayableSec": round(unique_playable_sec, 1),
         "targetMusicSec": target_music_sec,
-        "shortfallSec": round(shortfall_sec, 1),
+        "shortfallSec": round(effective_shortfall, 1),
         "minRepeatCycles": round(min_repeat_cycles, 2) if unique_playable_sec > 0 else None,
         "repeatRatio": round(repeat_ratio, 3),
         "daypartCoverage": daypart_coverage,
         "daypartShortfalls": daypart_shortfalls,
         "restrictedDayparts": restricted_dayparts,
-        "recommendedAdditionalSec": round(shortfall_sec, 1),
+        "bottleneckSubset": bottleneck_subset,
+        "subsetShortfalls": subset_shortfalls[:5],
+        "recommendedAdditionalSec": round(effective_shortfall, 1),
         "recommendedAdditionalTracks": recommended_additional_tracks,
         "strictFeasible": strict_feasible,
         "reasons": reasons,

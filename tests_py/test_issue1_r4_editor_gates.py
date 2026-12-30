@@ -94,15 +94,18 @@ def test_r4_validation_failure_degradation_blocks_validated_while_voluntary_musi
     finally:
         conn.close()
 
-    # Exporting 0 lines on a validation-failed plan must NEVER promote it to 'validated'!
-    export_tts_packages(
-        db1,
-        tmp_path / "ex1",
-        "2026-12-30",
-        "r001",
-        voice_version="v1",
-        purpose="production",
-    )
+    # Exporting on a validation-failed plan must be explicitly rejected and NEVER promote to 'validated'!
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="script_failed"):
+        export_tts_packages(
+            db1,
+            tmp_path / "ex1",
+            "2026-12-30",
+            "r001",
+            voice_version="v1",
+            purpose="production",
+        )
     conn = connect_db(db1)
     try:
         st = conn.execute("SELECT status FROM day_plans WHERE service_date='2026-12-30'").fetchone()["status"]

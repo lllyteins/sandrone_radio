@@ -282,6 +282,14 @@ def export_tts_packages(
     pending: list[dict[str, Any]] = []
 
     with db_session(db_path) as conn:
+        plan_row = conn.execute(
+            "SELECT status FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, revision),
+        ).fetchone()
+        if plan_row and plan_row["status"] == "script_failed":
+            raise ValueError(
+                f"DayPlan {service_date}/{revision} is in 'script_failed' state and cannot be exported for TTS"
+            )
         rows = conn.execute(
             """
             SELECT * FROM plan_lines
