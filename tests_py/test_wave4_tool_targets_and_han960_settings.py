@@ -22,6 +22,9 @@ def test_w4_1_dockerfile_and_compose_define_isolated_tts_runner_and_ncm_targets(
     compose = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))
     svcs = compose["services"]
 
+    assert svcs["radio-web"]["build"]["target"] == "runtime"
+    assert svcs["radio-worker"]["build"]["target"] == "runtime"
+
     tts = svcs["tts-runner"]
     assert tts["build"]["target"] == "tts-runner"
     assert tts["environment"]["PYTHONPATH"] == "/app"
