@@ -24,8 +24,8 @@
 | 编号 | 内容摘要 | 已实现 | 离线验证 | 真机验收 |
 | --- | --- | --- | --- | --- |
 | **T1–T7（首轮）** | 基础 R1–R6 + T4 本机审批 + T7 昨日离线回听与 Compose profile 分离（`b520bea`..`db556bb`） | ✅ | ✅（66 passed） | ⏳ 待 NAS |
-| **W1-1（P0）** | 普通日期 `resolve_holiday_tag_for_date` 按真实 `calendar_facts` schema 查询并延后至已发布检查之后 | ⏳ | ⏳ | ⏳ |
-| **W1-2（P0/P1）** | 快照库隔离失效旧 `trk-*` 行、同池副本策略顺序无关合并、非空骤降保护 `aborted_drop_guard`、FFmpeg 并行排空 stderr 与截止超时 | ⏳ | ⏳ | ⏳ |
+| **W1-1（P0）** | 普通日期 `resolve_holiday_tag_for_date` 按真实 `calendar_facts` schema 查询并延后至已发布检查之后 | ✅ | ✅ | ⏳ |
+| **W1-2（P0/P1）** | 快照库隔离失效旧 `trk-*` 行、同池副本策略顺序无关合并、非空骤降保护 `aborted_drop_guard`、FFmpeg 并行排空 stderr 与截止超时 | ✅ | ✅ | ⏳ |
 | **W1-3（P1）** | 7 时段 127 非空子集容量瓶颈分析与 `allow_recording_repeat` 有界重复 | ⏳ | ⏳ | ⏳ |
 | **W1-4（P0）** | `script_failed` 阻断 Worker 完成与手工导出绕过、真实请求级 token/次数预算预留、成功批次摘要复用与失败槽定向重试 | ⏳ | ⏳ | ⏳ |
 | **W2-1（P0）** | `_decode_b_asset_pcm` 真循环修复 + TTS 到齐后 48 kHz 统一时间线服务日配平（补合规备曲/循环短尾/超长重排）+ 预检→渲染→严格发布全链路测试 | ⏳ | ⏳ | ⏳ |

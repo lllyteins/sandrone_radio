@@ -259,8 +259,11 @@ def probe_audio_metadata(file_path: Path) -> dict[str, Any]:
                 if v is not None and str(v).strip():
                     raw_tags[str(k).lower()] = str(v).strip()
 
-    # Stream-decode to 48kHz stereo s16le in 64KB chunks to verify full decodability & exact 48k sample count
-    # without buffering the entire track PCM in memory (HDD & low-RAM friendly).
+    # Stream-decode to 48kHz stereo s16le in 64KB chunks while draining stderr concurrently
+    # in a daemon thread + enforcing an overall deadline to prevent pipe deadlock or hangs.
+    import threading
+    import time as _time
+
     proc = subprocess.Popen(
         [
             "ffmpeg",
@@ -282,25 +285,64 @@ def probe_audio_metadata(file_path: Path) -> dict[str, Any]:
         stderr=subprocess.PIPE,
     )
     total_bytes = 0
+    stderr_buf = bytearray()
+    stderr_cap = 8192
+    timed_out = threading.Event()
     assert proc.stdout is not None and proc.stderr is not None
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if len(stderr_buf) < stderr_cap:
+                    stderr_buf.extend(chunk[: stderr_cap - len(stderr_buf)])
+        except Exception:
+            pass
+
+    def _watchdog() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    timer = threading.Timer(60.0, _watchdog)
+    err_thread.start()
+    timer.start()
     try:
         while True:
             chunk = proc.stdout.read(65536)
             if not chunk:
                 break
             total_bytes += len(chunk)
-        stderr_bytes = proc.stderr.read()
-        rc = proc.wait(timeout=60)
+        rc = proc.wait(timeout=5)
     except Exception:
-        proc.kill()
-        proc.wait()
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         raise
     finally:
-        proc.stdout.close()
-        proc.stderr.close()
+        timer.cancel()
+        err_thread.join(timeout=2.0)
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
 
+    if timed_out.is_set():
+        raise RuntimeError(f"decode_timeout: {bytes(stderr_buf).decode('utf-8', errors='ignore')[:200]}")
     if rc != 0 or total_bytes < 4:
-        raise RuntimeError(f"decode_failed: {stderr_bytes.decode('utf-8', errors='ignore')[:200]}")
+        raise RuntimeError(f"decode_failed: {bytes(stderr_buf).decode('utf-8', errors='ignore')[:200]}")
 
     decoded_samples_48k = total_bytes // 4  # 2 channels * 2 bytes
 
@@ -438,6 +480,150 @@ class LibraryScanResult:
     details: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _merge_legacy_same_content_tracks(
+    conn: Any,
+    rec_id: str,
+    file_sha: str,
+    now_iso: str,
+) -> None:
+    """
+    Order-independent deterministic migration of all legacy `trk-*` rows sharing `content_hash == file_sha`
+    into canonical `rec_id`:
+    - Groups all pool_members across (rec_id + all legacy rows) per pool_id before writing:
+      * banned: OR (banned always wins)
+      * favorite: OR
+      * weight: max()
+      * is_vocal: OR
+      * intro_safe_ms: min() (most conservative)
+      * allowed_dayparts: intersection of all non-empty restrictions (never expands permission;
+        records 'legacy_merge_daypart_conflict' on recording_versions if disjoint)
+      * holiday_tags: sorted union
+    - Migrates plan_events and play_history references, then deletes the legacy `trk-*` rows.
+    """
+    legacy_rows = conn.execute(
+        "SELECT id FROM tracks WHERE content_hash = ? AND id != ? ORDER BY id ASC",
+        (file_sha, rec_id),
+    ).fetchall()
+    if not legacy_rows:
+        return
+
+    old_ids = [r["id"] for r in legacy_rows]
+    all_ids = [rec_id] + old_ids
+    q_all = ",".join("?" for _ in all_ids)
+    all_pms = [
+        dict(r)
+        for r in conn.execute(
+            f"SELECT * FROM pool_members WHERE track_id IN ({q_all}) ORDER BY pool_id ASC, track_id ASC",
+            all_ids,
+        ).fetchall()
+    ]
+
+    by_pool: dict[str, list[dict[str, Any]]] = {}
+    for pm in all_pms:
+        by_pool.setdefault(pm["pool_id"], []).append(pm)
+
+    daypart_conflict = False
+    for pool_id, group in by_pool.items():
+        banned = 1 if any(int(r.get("banned") or 0) for r in group) else 0
+        favorite = 1 if any(int(r.get("favorite") or 0) for r in group) else 0
+        weight = max(float(r.get("weight") or 1.0) for r in group)
+        is_vocal = 1 if any(int(r.get("is_vocal") or 0) for r in group) else 0
+        intro_safe_ms = 0 if is_vocal else min(int(r.get("intro_safe_ms") or 0) for r in group)
+
+        non_empty_dp_sets: list[set[str]] = []
+        for r in group:
+            dps = [str(x) for x in json.loads(r.get("allowed_dayparts_json") or "[]") if str(x).strip()]
+            if dps:
+                non_empty_dp_sets.append(set(dps))
+        if not non_empty_dp_sets:
+            merged_dps: list[str] = []
+        else:
+            inter = set.intersection(*non_empty_dp_sets)
+            if inter:
+                merged_dps = sorted(inter)
+            else:
+                daypart_conflict = True
+                # Keep the most restrictive (smallest) sorted set rather than expanding to all dayparts
+                merged_dps = sorted(min(non_empty_dp_sets, key=lambda s: (len(s), sorted(s))))
+
+        holiday_union: set[str] = set()
+        for r in group:
+            for h in json.loads(r.get("holiday_tags_json") or "[]"):
+                if str(h).strip():
+                    holiday_union.add(str(h).strip())
+
+        # Deterministic metadata pick from sorted group
+        ref = group[0]
+        mood = next((r["mood"] for r in group if r.get("mood") and r["mood"] != "calm"), ref.get("mood") or "calm")
+        energy = float(ref.get("energy") if ref.get("energy") is not None else 0.4)
+        bpm = next((r["bpm"] for r in group if r.get("bpm") is not None), None)
+        source_work = next((r["source_work"] for r in group if r.get("source_work")), "")
+
+        conn.execute(
+            """
+            INSERT INTO pool_members (
+                pool_id, track_id, weight, banned, favorite, allowed_dayparts_json,
+                holiday_tags_json, mood, is_vocal, energy, bpm, source_work, intro_safe_ms, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(pool_id, track_id) DO UPDATE SET
+                weight=excluded.weight,
+                banned=excluded.banned,
+                favorite=excluded.favorite,
+                allowed_dayparts_json=excluded.allowed_dayparts_json,
+                holiday_tags_json=excluded.holiday_tags_json,
+                mood=excluded.mood,
+                is_vocal=excluded.is_vocal,
+                energy=excluded.energy,
+                bpm=excluded.bpm,
+                source_work=excluded.source_work,
+                intro_safe_ms=excluded.intro_safe_ms,
+                updated_at=excluded.updated_at
+            """,
+            (
+                pool_id,
+                rec_id,
+                weight,
+                banned,
+                favorite,
+                json.dumps(merged_dps, ensure_ascii=False),
+                json.dumps(sorted(holiday_union), ensure_ascii=False),
+                mood,
+                is_vocal,
+                energy,
+                bpm,
+                source_work,
+                intro_safe_ms,
+                now_iso,
+            ),
+        )
+
+    if daypart_conflict:
+        rv = conn.execute("SELECT reason_codes_json FROM recording_versions WHERE id = ?", (rec_id,)).fetchone()
+        if rv:
+            codes = json.loads(rv["reason_codes_json"] or "[]")
+            if "legacy_merge_daypart_conflict" not in codes:
+                codes.append("legacy_merge_daypart_conflict")
+                conn.execute(
+                    "UPDATE recording_versions SET reason_codes_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(codes, ensure_ascii=False), now_iso, rec_id),
+                )
+
+    for old_id in old_ids:
+        conn.execute(
+            """
+            UPDATE plan_events
+            SET track_id = ?, recording_version_id = COALESCE(recording_version_id, ?)
+            WHERE track_id = ?
+            """,
+            (rec_id, rec_id, old_id),
+        )
+        conn.execute(
+            "UPDATE play_history SET track_id = ? WHERE track_id = ?",
+            (rec_id, old_id),
+        )
+        conn.execute("DELETE FROM tracks WHERE id = ?", (old_id,))
+
+
 def _migrate_legacy_track_row(
     conn: Any,
     rec_id: str,
@@ -453,12 +639,7 @@ def _migrate_legacy_track_row(
 ) -> None:
     """
     Safely upsert `tracks` for `rec_id` WITHOUT triggering `INSERT OR REPLACE` cascade deletes
-    on `pool_members`.
-    - If a legacy `trk-*` row exists with the SAME `content_hash`, explicitly migrate all
-      `pool_members`, `plan_events`, and `play_history` references to `rec_id` (idempotently),
-      preserving favorite/banned/weight/dayparts/etc.
-    - If another track occupies `rel_path` with a DIFFERENT `content_hash`, retire its path
-      instead of inheriting its pool settings or approval.
+    on `pool_members`, and deterministically merge all legacy same-content `trk-*` rows.
     """
     # 1. Retire any DIFFERENT-content track currently occupying `rel_path`
     occupant = conn.execute(
@@ -475,7 +656,7 @@ def _migrate_legacy_track_row(
             (f"{rel_path}#superseded-{occupant['id'][-8:]}", now_iso, occupant["id"]),
         )
 
-    # 2. Find legacy same-content tracks (e.g. old `trk-*` rows) to migrate
+    # 2. Release `rel_path` from any legacy same-content track before upserting `rec_id`
     legacy_rows = conn.execute(
         "SELECT id, rel_path FROM tracks WHERE content_hash = ? AND id != ?",
         (file_sha, rec_id),
@@ -546,56 +727,8 @@ def _migrate_legacy_track_row(
             ),
         )
 
-    # 4. Migrate pool_members, plan_events, and play_history from each legacy same-content row
-    for leg in legacy_rows:
-        old_id = leg["id"]
-        old_memberships = conn.execute(
-            "SELECT * FROM pool_members WHERE track_id = ?",
-            (old_id,),
-        ).fetchall()
-        for pm in old_memberships:
-            already = conn.execute(
-                "SELECT 1 FROM pool_members WHERE pool_id = ? AND track_id = ?",
-                (pm["pool_id"], rec_id),
-            ).fetchone()
-            if not already:
-                conn.execute(
-                    """
-                    INSERT INTO pool_members (
-                        pool_id, track_id, weight, banned, favorite, allowed_dayparts_json,
-                        holiday_tags_json, mood, is_vocal, energy, bpm, source_work, intro_safe_ms, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        pm["pool_id"],
-                        rec_id,
-                        pm["weight"],
-                        pm["banned"],
-                        pm["favorite"],
-                        pm["allowed_dayparts_json"],
-                        pm["holiday_tags_json"],
-                        pm["mood"],
-                        pm["is_vocal"],
-                        pm["energy"],
-                        pm["bpm"],
-                        pm["source_work"],
-                        pm["intro_safe_ms"],
-                        now_iso,
-                    ),
-                )
-        conn.execute(
-            """
-            UPDATE plan_events
-            SET track_id = ?, recording_version_id = COALESCE(recording_version_id, ?)
-            WHERE track_id = ?
-            """,
-            (rec_id, rec_id, old_id),
-        )
-        conn.execute(
-            "UPDATE play_history SET track_id = ? WHERE track_id = ?",
-            (rec_id, old_id),
-        )
-        conn.execute("DELETE FROM tracks WHERE id = ?", (old_id,))
+    # 4. Order-independent merge of all legacy same-content `trk-*` pool_members & history
+    _merge_legacy_same_content_tracks(conn, rec_id, file_sha, now_iso)
 
 
 def _reconcile_recording_availability(conn: Any, now_iso: str) -> None:
@@ -690,12 +823,26 @@ def _reconcile_recording_availability(conn: Any, now_iso: str) -> None:
                 (reason_code, now_iso, rec_id),
             )
 
+    # Isolate any unmigrated legacy `trk-*` tracks not backed by a recording_version (missing/corrupt before migration)
+    conn.execute(
+        """
+        UPDATE tracks
+        SET playable = 0, disabled_reason = 'unmigrated_legacy_missing', updated_at = ?
+        WHERE id NOT IN (SELECT id FROM recording_versions)
+          AND playable != 0
+        """,
+        (now_iso,),
+    )
+
 
 def scan_library_snapshot(
     music_dir: Path,
     db_path: Path,
     root_id: str = "default",
     auto_approve_pool: str | None = None,
+    max_drop_ratio: float = 0.5,
+    min_drop_count: int = 10,
+    allow_large_drop: bool = False,
 ) -> LibraryScanResult:
     """
     Read-only snapshot-protected library scan.
@@ -764,6 +911,29 @@ def scan_library_snapshot(
             root_path=str(music_dir),
             error_reason=reason,
         )
+
+    # Guard against sudden non-empty mass drop (e.g. disconnected subdirectory / partial mount)
+    if prev_count > 0 and not allow_large_drop:
+        dropped = prev_count - len(audio_candidates)
+        drop_ratio = dropped / prev_count
+        if dropped >= min_drop_count and drop_ratio >= max_drop_ratio:
+            reason = (
+                f"drop_guard: discovered {len(audio_candidates)} vs previous {prev_count} "
+                f"(dropped {dropped}, {drop_ratio:.0%}); refusing to wipe active snapshot without allow_large_drop=True"
+            )
+            with db_session(db_path) as conn:
+                conn.execute(
+                    "UPDATE scan_runs SET status = 'aborted_drop_guard', finished_at = ?, error_reason = ? WHERE scan_run_id = ?",
+                    (_now_iso(), reason, scan_run_id),
+                )
+            return LibraryScanResult(
+                scan_run_id=scan_run_id,
+                snapshot_id=prev_snap["snapshot_id"] if prev_snap else None,
+                status="aborted_drop_guard",
+                root_path=str(music_dir),
+                discovered_count=len(audio_candidates),
+                error_reason=reason,
+            )
 
     # Phase 1: Short read-only DB snapshot of current state
     with db_session(db_path) as conn:
@@ -1033,6 +1203,8 @@ def scan_library_snapshot(
                     )
                     res.duplicate_files += 1
                     res.details.append({"relPath": rel_path, "category": "duplicate", "recordingId": rec_id})
+                # Also deterministically merge any legacy `trk-*` rows sharing this content_sha
+                _merge_legacy_same_content_tracks(conn, rec_id, file_sha, now_iso)
                 seen_shas_this_run.setdefault(file_sha, rel_path)
                 continue
 
