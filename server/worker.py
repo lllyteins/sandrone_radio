@@ -48,15 +48,23 @@ def resolve_holiday_tag_for_date(db_path: Path, service_date: str) -> str | None
     try:
         row = conn.execute(
             """
-            SELECT fact_id, title FROM calendar_facts
+            SELECT id, content FROM calendar_facts
             WHERE category = 'holiday'
-              AND (valid_from IS NULL OR valid_from <= ?)
-              AND (valid_to IS NULL OR valid_to >= ?)
+              AND date_start <= ?
+              AND date_end >= ?
             ORDER BY id DESC LIMIT 1
             """,
             (service_date, service_date),
         ).fetchone()
-        return str(row["fact_id"]) if row else None
+        if not row:
+            return None
+        fid = str(row["id"])
+        # Map canonical station calendar IDs to pool holiday_tags where applicable
+        if fid.endswith("0101"):
+            return "new_year"
+        if fid.endswith("1231"):
+            return "new_year_eve"
+        return fid
     finally:
         conn.close()
 
@@ -147,10 +155,9 @@ def worker_tick(
     tomorrow = target_date or (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
     hour = now_dt.hour
     target_rev = _resolve_target_revision(config.db_path, tomorrow, revision)
-    holiday_tag = resolve_holiday_tag_for_date(config.db_path, tomorrow)
     actions: list[str] = []
 
-    # Check if THIS target revision is already published (allows r002 replacement if explicitly targeted)
+    # Check if THIS target revision is already published BEFORE resolving holiday tags or starting jobs
     conn = connect_db(config.db_path)
     try:
         already_pub = conn.execute(
@@ -164,9 +171,11 @@ def worker_tick(
             "nowLocal": now_dt.isoformat(),
             "targetDate": tomorrow,
             "revision": already_pub["revision"],
-            "holidayTag": holiday_tag,
+            "holidayTag": None,
             "actions": [f"already_published:{tomorrow}/{already_pub['revision']}"],
         }
+
+    holiday_tag = resolve_holiday_tag_for_date(config.db_path, tomorrow)
 
     plan_status = _get_plan_status(config.db_path, tomorrow, target_rev)
 

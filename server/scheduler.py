@@ -147,33 +147,62 @@ def _sample_weighted(rng: random.Random, scored: list[tuple[dict[str, Any], floa
 
 
 def _load_pool_candidates(conn, pool_id: str) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        """
-        SELECT
-            t.id, t.recording_key, t.work_key, t.rel_path, t.content_hash,
-            t.duration_samples_48k, t.title, t.artist,
-            pm.weight, pm.banned, pm.favorite, pm.allowed_dayparts_json,
-            pm.holiday_tags_json, pm.mood, pm.is_vocal, pm.energy, pm.bpm,
-            pm.source_work, pm.intro_safe_ms
-        FROM pool_members pm
-        JOIN tracks t ON t.id = pm.track_id
-        LEFT JOIN recording_versions rv ON rv.id = t.id
-        WHERE pm.pool_id = ?
-          AND t.playable = 1
-          AND pm.banned = 0
-          AND t.duration_samples_48k > 0
-          AND (
-              rv.id IS NULL
-              OR (
-                  rv.local_availability = 'available'
-                  AND rv.owner_approval = 'approved'
-                  AND rv.playout_eligibility = 'eligible'
+    has_active_snapshot = (
+        conn.execute("SELECT 1 FROM library_snapshots WHERE is_active = 1 LIMIT 1").fetchone()
+        is not None
+    )
+    if has_active_snapshot:
+        # Production snapshot-enabled DB: strictly require verified recording_versions backing
+        rows = conn.execute(
+            """
+            SELECT
+                t.id, t.recording_key, t.work_key, t.rel_path, t.content_hash,
+                t.duration_samples_48k, t.title, t.artist,
+                pm.weight, pm.banned, pm.favorite, pm.allowed_dayparts_json,
+                pm.holiday_tags_json, pm.mood, pm.is_vocal, pm.energy, pm.bpm,
+                pm.source_work, pm.intro_safe_ms
+            FROM pool_members pm
+            JOIN tracks t ON t.id = pm.track_id
+            JOIN recording_versions rv ON rv.id = t.id
+            WHERE pm.pool_id = ?
+              AND t.playable = 1
+              AND pm.banned = 0
+              AND t.duration_samples_48k > 0
+              AND rv.local_availability = 'available'
+              AND rv.owner_approval = 'approved'
+              AND rv.playout_eligibility = 'eligible'
+            ORDER BY t.id ASC
+            """,
+            (pool_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT
+                t.id, t.recording_key, t.work_key, t.rel_path, t.content_hash,
+                t.duration_samples_48k, t.title, t.artist,
+                pm.weight, pm.banned, pm.favorite, pm.allowed_dayparts_json,
+                pm.holiday_tags_json, pm.mood, pm.is_vocal, pm.energy, pm.bpm,
+                pm.source_work, pm.intro_safe_ms
+            FROM pool_members pm
+            JOIN tracks t ON t.id = pm.track_id
+            LEFT JOIN recording_versions rv ON rv.id = t.id
+            WHERE pm.pool_id = ?
+              AND t.playable = 1
+              AND pm.banned = 0
+              AND t.duration_samples_48k > 0
+              AND (
+                  rv.id IS NULL
+                  OR (
+                      rv.local_availability = 'available'
+                      AND rv.owner_approval = 'approved'
+                      AND rv.playout_eligibility = 'eligible'
+                  )
               )
-          )
-        ORDER BY t.id ASC
-        """,
-        (pool_id,),
-    ).fetchall()
+            ORDER BY t.id ASC
+            """,
+            (pool_id,),
+        ).fetchall()
     out: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
