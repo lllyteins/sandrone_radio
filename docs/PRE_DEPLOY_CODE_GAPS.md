@@ -34,8 +34,10 @@
 | **W3-2（P1）** | `heartbeat_job`/`complete_job`/`fail_job` 增加有效期校验（禁止过期租约复活）+ `LeaseRenewer` 覆盖扫描/编剧/发布 QC | ✅ | ✅ | ⏳ |
 | **W4-1（P1）** | 独立 `tts-runner` / `ncm-cli` Docker target（预装依赖、去除 Web `:8713/healthz`、明确 `PYTHONPATH` 与只读私有 profile 挂载）+ Han960 provider 配置/缓存键接口预留 | ✅ | ✅ | ✅（NAS ARM64 构建启动与 CLI/Python 依赖实测通过） |
 | **W4-2（收口）** | 全量后端 + 前端 + TTS 回归与文档回填（供 Issue #1 逐项复验） | ✅ | ✅ | ⏳ |
-| **E-v4（Comment #7）** | Editorial v4：`plan_day_v4.txt`、`system_v4.txt`、`examples/day_v4.json`、真可听邻接、`editorialBrief`/`requires` 依赖降级、`storyThread`/`memoryDelta` 记忆投影与缓存重放、`pauseAfterMs` 落库与 48 kHz 混音消费、完整批次缓存键 | ✅ | ✅ | ⏳（待同步 NAS 与真实 DeepSeek 试播） |
+| **E-v4（Comment #7）** | Editorial v4：`plan_day_v4.txt`、`system_v4.txt`、`examples/day_v4.json`、真可听邻接、`editorialBrief`/`requires` 依赖降级、`storyThread`/`memoryDelta` 记忆投影与缓存重放、`pauseAfterMs` 落库与 48 kHz 混音消费、完整批次缓存键 | ✅ | ✅（53 passed） | ✅（NAS 真实 DeepSeek `deepseek-flash` 试播通过） |
+| **Han960 OneShot（Comment #8）** | `tools/tts/han960/` 11 个官方校验文件（SHA-256 `86b06cc8...`）、多语种自动补行、`worker.py`/`multi.py`/`submit.py`/`job.py` + `tts-runner` 无头 `keyrings.alt` 持久化 | ✅ | ✅ | ✅（Colab T4 实测 11 句 / 48.24s、自动补 35 行、自动释放） |
 | **N-02（NAS 冷启）** | NAS（UGREEN ARM64 / HDD）部署 `radio-web`（`:8713`），`/healthz` 200、`/readyz` 503、`/api/v1/now` `offline` | ✅ | ✅ | ✅（2026-12-30 真机实测通过） |
+| **N-03/04 试听里程碑** | NAS 真实曲库只读扫描（385 文件 → 380 去重录音 / 13.01h / 0 损坏，零自动放行）、`ncm-cli` 实名登录、32.36 分钟 48 kHz AAC-LC 试听流混音与 Web 206 流式上线（`:8713`） | ✅ | ✅ | ✅（2026-12-31 深夜试听版上线；全天 24h 正式版待 B 类音效与曲池审定） |
 
 ---
 
