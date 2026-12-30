@@ -106,9 +106,6 @@ services:
       context: .
       dockerfile: Dockerfile
       target: tts-runner
-      args:
-        UID: "${RADIO_UID:-1000}"
-        GID: "${RADIO_GID:-1000}"
     container_name: sandrone-radio-tts-runner
     user: "${RADIO_UID:-1000}:${RADIO_GID:-1000}"
     working_dir: /app

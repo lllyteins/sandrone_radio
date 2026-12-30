@@ -32,8 +32,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       tzdata \
       curl \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g ${GID} radio \
-    && useradd -m -u ${UID} -g ${GID} -s /bin/sh radio
+    && groupadd -f -g ${GID} radio \
+    && (id -u ${UID} >/dev/null 2>&1 || useradd -m -u ${UID} -g ${GID} -s /bin/sh radio)
 
 WORKDIR /app
 COPY requirements.txt ./
