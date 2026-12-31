@@ -128,6 +128,7 @@ docker compose --env-file .env --profile worker run --rm --no-deps radio-worker 
 | [`docs/LIBRARY.md`](docs/LIBRARY.md) | 只读曲库快照、LRC/NCM 匹配与五维审核工作流 |
 | [`docs/COLAB.md`](docs/COLAB.md) | Colab T4 Han960 W8 离线批量 TTS 与本机审批手册 |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | NAS 部署、备份、清理与日常运维手册 |
+| [`docs/NAS_DEPLOYMENT_AND_PITFALLS.md`](docs/NAS_DEPLOYMENT_AND_PITFALLS.md) | NAS 真机实操方案、无人值守云端 TTS 鉴权与全量踩坑记录（脱敏版） |
 | [`docs/design/NAS-START.md`](docs/design/NAS-START.md) | NAS 真机开工与逐关验收清单（`N-01`–`N-08`） |
 | [`docs/PRE_DEPLOY_CODE_GAPS.md`](docs/PRE_DEPLOY_CODE_GAPS.md) | 真机部署前代码缺口与三态验收追踪 |
 | [`docs/NCM.md`](docs/NCM.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md) · [`docs/TEST_MATRIX.md`](docs/TEST_MATRIX.md) | 网易云只读适配、里程碑路线图与测试矩阵 |

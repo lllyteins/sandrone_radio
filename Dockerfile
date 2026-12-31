@@ -54,17 +54,19 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8713"]
 
-# Stage 3: Isolated owner-side TTS runner (Colab CLI + Drive OAuth + private_batch.py)
+# Stage 3: Isolated owner-side TTS runner (Colab CLI + Drive OAuth + rclone + private_batch.py)
 # Never inherits the Web :8713 healthcheck; credentials stay strictly on NAS volume.
 FROM runtime AS tts-runner
 USER root
-RUN pip install --no-cache-dir \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      rclone \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir \
       "google-colab-cli==0.8.1" \
       "google-auth>=2.29.0" \
-      "numpy>=2.0.0" \
       "scipy>=1.13.0" \
-      "soundfile>=0.12.1"
-RUN pip install --no-cache-dir "keyrings.alt>=5.0.0"
+      "soundfile>=0.12.1" \
+      "keyrings.alt>=5.0.0"
 COPY tools/tts ./tools/tts
 ENV PYTHONPATH=/app \
     HOME=/tts-home \
