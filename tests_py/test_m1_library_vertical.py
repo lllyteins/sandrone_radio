@@ -100,6 +100,11 @@ def test_m1_same_artist_strict_fact_scoping_and_bidirectional_inspect(tmp_path: 
             )
         return json.dumps({"slots": slots_out}, ensure_ascii=False), "stop"
 
+    # 1. Identical fixture provider rerun hits persisted batch cache (0 new calls)
+    rep_cached = generate_scripts_for_day_plan(db_path, "2026-12-30", "r001-m1")
+    assert rep_cached.reused_cached_batches >= 1
+
+    # 2. Switching provider_fn invalidates batch cache and captures exact scoped payloads
     # Confirm top-level payload NEVER broadcasts global musicFacts
     generate_scripts_for_day_plan(db_path, "2026-12-30", "r001-m1", provider_fn=spy_provider)
     assert captured_payloads

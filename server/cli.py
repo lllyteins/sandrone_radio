@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .config import load_config
 from .db import connect_db, init_db
-from .deepseek_editor import generate_scripts_for_day_plan, rewrite_single_line
+from .deepseek_editor import generate_scripts_for_day_plan, retry_failed_slots, rewrite_single_line
 from .mixer import build_demo_90s_broadcast
 from .overlap_mixer import build_audition_tape
 from .pools import add_all_playable_tracks_to_pool, import_pool_metadata
@@ -90,6 +90,11 @@ def main(argv: list[str] | None = None) -> int:
     p_script = sub.add_parser("script", help="Generate and validate scripts for a frozen day plan")
     p_script.add_argument("--date", required=True)
     p_script.add_argument("--rev", default="r001")
+
+    p_retry = sub.add_parser("retry-failed-slots", help="Retry ONLY invalid/missing editorial slots (preserving voiced takes)")
+    p_retry.add_argument("--date", required=True)
+    p_retry.add_argument("--rev", default="r001")
+    p_retry.add_argument("--max-requests", type=int, default=None)
 
     p_rewrite = sub.add_parser("rewrite-line", help="Edit a single line and invalidate only its voice take")
     p_rewrite.add_argument("--line-id", required=True)
@@ -285,6 +290,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "script":
         res = generate_scripts_for_day_plan(cfg.db_path, args.date, args.rev)
         print(json.dumps(res.__dict__, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "retry-failed-slots":
+        res = retry_failed_slots(cfg.db_path, args.date, args.rev, max_requests=args.max_requests)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "rewrite-line":
