@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from .db import connect_db, db_session, init_db
+from .scanner import probe_audio, sha256_file
+from .scheduler import SAMPLE_RATE_48K
 
 VALID_DAYPARTS = {
     "dawn",
@@ -272,3 +274,206 @@ def add_all_playable_tracks_to_pool(db_path: Path, pool_id: str, is_emergency: b
             )
             count += 1
     return count
+
+
+def set_track_safety_window(
+    db_path: Path,
+    track_id: str,
+    *,
+    safe_intro_ms: int = 0,
+    safe_outro_ms: int = 0,
+    first_vocal_ms: int | None = None,
+    last_vocal_end_ms: int | None = None,
+    reviewed: bool = True,
+    source: str = "manual_review",
+    version: str = "v1",
+    expected_content_hash: str | None = None,
+    is_vocal: bool = False,
+) -> dict[str, Any]:
+    """
+    D3 #1: Persist track safety window metadata bound to a concrete track content_hash.
+    - Unreviewed windows or content_hash mismatches are NEVER activated (effective=0).
+    - Vocal tracks default to 0 unless explicitly reviewed with verified vocal boundary & safety margin.
+    """
+    init_db(db_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with db_session(db_path) as conn:
+        tr = conn.execute(
+            "SELECT id, content_hash, duration_samples_48k FROM tracks WHERE id = ?",
+            (track_id,),
+        ).fetchone()
+        if not tr:
+            raise ValueError(f"Track {track_id} not found")
+        if expected_content_hash and tr["content_hash"] != expected_content_hash:
+            raise ValueError(
+                f"Track {track_id} content_hash mismatch ({tr['content_hash']} != {expected_content_hash}); safety window invalidated"
+            )
+        dur_ms = (int(tr["duration_samples_48k"]) * 1000) // SAMPLE_RATE_48K
+        margin_ms = 300
+        eff_intro = max(0, int(safe_intro_ms)) if reviewed else 0
+        eff_outro = max(0, int(safe_outro_ms)) if reviewed else 0
+        if is_vocal:
+            # Vocal safety: require explicit first_vocal_ms / last_vocal_end_ms with protective margin!
+            if first_vocal_ms is None or first_vocal_ms <= margin_ms:
+                eff_intro = 0
+            else:
+                eff_intro = min(eff_intro, max(0, int(first_vocal_ms) - margin_ms))
+            if last_vocal_end_ms is None or (dur_ms - int(last_vocal_end_ms)) <= margin_ms:
+                eff_outro = 0
+            else:
+                eff_outro = min(eff_outro, max(0, dur_ms - int(last_vocal_end_ms) - margin_ms))
+
+        eff_intro = min(eff_intro, dur_ms // 2)
+        eff_outro = min(eff_outro, dur_ms // 2)
+
+        conn.execute(
+            """
+            UPDATE tracks
+            SET intro_safe_ms = ?, safe_outro_ms = ?, first_vocal_ms = ?, last_vocal_end_ms = ?,
+                safety_reviewed = ?, safety_source = ?, safety_version = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                eff_intro,
+                eff_outro,
+                first_vocal_ms,
+                last_vocal_end_ms,
+                1 if reviewed else 0,
+                source,
+                version,
+                now_iso,
+                track_id,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE pool_members
+            SET intro_safe_ms = ?, safe_outro_ms = ?, safety_reviewed = ?, is_vocal = ?, updated_at = ?
+            WHERE track_id = ?
+            """,
+            (eff_intro, eff_outro, 1 if reviewed else 0, 1 if is_vocal else 0, now_iso, track_id),
+        )
+    return {
+        "trackId": track_id,
+        "contentHash": tr["content_hash"],
+        "safeIntroMs": eff_intro,
+        "safeOutroMs": eff_outro,
+        "firstVocalMs": first_vocal_ms,
+        "lastVocalEndMs": last_vocal_end_ms,
+        "reviewed": bool(reviewed),
+        "source": source,
+        "version": version,
+    }
+
+
+def register_music_bed(
+    db_path: Path,
+    bed_id: str,
+    audio_path: Path,
+    *,
+    rel_path: str | None = None,
+    loop_start_ms: int = 0,
+    loop_end_ms: int = 0,
+    crossfade_ms: int = 200,
+    is_vocal: bool = False,
+    approved: bool = True,
+    allowed_dayparts: list[str] | None = None,
+    target_duck_db: float = -16.0,
+    version: str = "v1",
+) -> dict[str, Any]:
+    """
+    D3 #1: Register a dedicated instrumental music bed (non-vocal, loop points, crossfade).
+    Vocal beds CANNOT be approved!
+    """
+    init_db(db_path)
+    if is_vocal and approved:
+        raise ValueError("Music bed cannot be approved when is_vocal=True")
+    if not audio_path.is_file():
+        raise FileNotFoundError(f"Music bed audio not found: {audio_path}")
+
+    probed = probe_audio(audio_path)
+    dur_sec = float(probed["format"]["duration"])
+    dur_samples = max(1, int(round(dur_sec * SAMPLE_RATE_48K)))
+    c_hash = sha256_file(audio_path)
+    l_start = max(0, min(dur_samples - 1, (int(loop_start_ms) * SAMPLE_RATE_48K) // 1000))
+    l_end = (int(loop_end_ms) * SAMPLE_RATE_48K) // 1000 if loop_end_ms > 0 else dur_samples
+    l_end = max(l_start + 1, min(dur_samples, l_end))
+    dp_list = list(allowed_dayparts or [])
+    invalid_dp = [d for d in dp_list if d not in VALID_DAYPARTS]
+    if invalid_dp:
+        raise ValueError(f"Invalid allowed_dayparts for music bed: {invalid_dp}")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    eff_rel = rel_path or str(audio_path)
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO music_beds (
+                bed_id, rel_path, content_hash, duration_samples_48k,
+                loop_start_sample, loop_end_sample, crossfade_ms,
+                is_vocal, approved, allowed_dayparts_json, target_duck_db, version, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(bed_id) DO UPDATE SET
+                rel_path=excluded.rel_path,
+                content_hash=excluded.content_hash,
+                duration_samples_48k=excluded.duration_samples_48k,
+                loop_start_sample=excluded.loop_start_sample,
+                loop_end_sample=excluded.loop_end_sample,
+                crossfade_ms=excluded.crossfade_ms,
+                is_vocal=excluded.is_vocal,
+                approved=excluded.approved,
+                allowed_dayparts_json=excluded.allowed_dayparts_json,
+                target_duck_db=excluded.target_duck_db,
+                version=excluded.version,
+                updated_at=excluded.updated_at
+            """,
+            (
+                bed_id,
+                eff_rel,
+                c_hash,
+                dur_samples,
+                l_start,
+                l_end,
+                max(0, int(crossfade_ms)),
+                1 if is_vocal else 0,
+                1 if (approved and not is_vocal) else 0,
+                json.dumps(dp_list, ensure_ascii=False),
+                float(target_duck_db),
+                version,
+                now_iso,
+            ),
+        )
+    return {
+        "bedId": bed_id,
+        "relPath": eff_rel,
+        "contentHash": c_hash,
+        "durationSamples48k": dur_samples,
+        "loopStartSample": l_start,
+        "loopEndSample": l_end,
+        "crossfadeMs": max(0, int(crossfade_ms)),
+        "approved": bool(approved and not is_vocal),
+        "targetDuckDb": float(target_duck_db),
+        "version": version,
+    }
+
+
+def list_approved_music_beds(db_path: Path, daypart: str | None = None) -> list[dict[str, Any]]:
+    init_db(db_path)
+    conn = connect_db(db_path)
+    try:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM music_beds WHERE approved = 1 AND is_vocal = 0 ORDER BY bed_id ASC"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        dps = json.loads(r.get("allowed_dayparts_json") or "[]")
+        if daypart and dps and daypart not in dps:
+            continue
+        r["allowed_dayparts"] = dps
+        out.append(r)
+    return out

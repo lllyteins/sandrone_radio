@@ -41,6 +41,7 @@ ALLOWED_SLOT_KEYS = {
     "decision",
     "trackId",
     "transition",
+    "mixMode",
     "teaser",
     "lines",
     "direction",
@@ -50,6 +51,7 @@ ALLOWED_SLOT_KEYS = {
     "storyThread",
     "memoryDelta",
 }
+ALLOWED_MIX_MODES = {"dry", "intro", "outro", "bed"}
 ALLOWED_LINE_KEYS = {"displayText", "ttsText", "factIds", "pauseAfterMs"}
 BANNED_CLICHES = ("各位听众大家好", "接下来让我们", "亲爱的听众朋友", "欢迎收听本台直播")
 STAGE_DIRECTION_RE = re.compile(r"[\[\]〔〕【】]|（[^）]{1,12}）|\(\d+[:：]\d+\)")
@@ -190,20 +192,57 @@ def validate_slot_output(slot_out: Any, spec: dict[str, Any]) -> list[str]:
     if transition is not None and transition not in ("clean", "preannounce", "under_last_line"):
         errors.append(f"invalid transition: {transition}")
 
+    mix_mode = slot_out.get("mixMode")
+    if mix_mode is not None and mix_mode not in ALLOWED_MIX_MODES:
+        errors.append(f"invalid mixMode: {mix_mode}")
+
     safe_intro_ms = int(spec.get("safeIntroMs") or 0)
+    safe_outro_ms = int(spec.get("safeOutroMs") or 0)
     brief_max_overlap = int(brief.get("maxOverlapMs") or 0) if brief is not None else safe_intro_ms
+    brief_max_outro = int(brief.get("maxOutroMs") or safe_outro_ms) if brief is not None else safe_outro_ms
+    req_overlap_present = "requestedOverlapMs" in slot_out
     req_overlap = slot_out.get("requestedOverlapMs")
+
+    # D2 Case 3 / D3 #2 strict contract: when editorialBrief is present (or mixMode is set),
+    # omitting requestedOverlapMs or passing null on a speak slot is rejected as incomplete!
+    if decision == "speak" and (brief is not None or mix_mode is not None):
+        if not req_overlap_present or req_overlap is None:
+            errors.append("requestedOverlapMs is required for speak slots (use 0 for no overlap)")
+
     if req_overlap is not None:
         if not isinstance(req_overlap, int) or isinstance(req_overlap, bool) or req_overlap < 0:
             errors.append(f"invalid requestedOverlapMs: {req_overlap}")
         elif decision == "music_only" and req_overlap != 0:
             errors.append("music_only decision must have requestedOverlapMs=0")
-        elif transition == "under_last_line":
+        elif mix_mode == "dry" and req_overlap != 0:
+            errors.append("mixMode=dry must have requestedOverlapMs=0")
+        elif mix_mode == "bed" and req_overlap != 0:
+            errors.append("mixMode=bed must have requestedOverlapMs=0")
+        elif mix_mode == "outro":
+            cap_out = min(safe_outro_ms, brief_max_outro) if brief is not None else safe_outro_ms
+            if cap_out <= 0 or req_overlap <= 0 or req_overlap > cap_out:
+                errors.append(f"mixMode=outro requestedOverlapMs {req_overlap} out of allowed cap 1..{cap_out}")
+        elif transition == "under_last_line" or mix_mode == "intro":
             cap = min(safe_intro_ms, brief_max_overlap) if brief is not None else safe_intro_ms
             if cap <= 0 or req_overlap <= 0 or req_overlap > cap:
                 errors.append(f"requestedOverlapMs {req_overlap} out of allowed overlap cap 1..{cap}")
         elif transition is not None and transition != "under_last_line" and req_overlap != 0:
-            errors.append("requestedOverlapMs must be 0 unless transition is under_last_line")
+            errors.append("requestedOverlapMs must be 0 unless transition is under_last_line or mixMode is intro/outro")
+
+    if decision == "speak" and mix_mode == "intro":
+        if not spec.get("nextTrack") or safe_intro_ms <= 0:
+            errors.append("mixMode=intro requires audible nextTrack and safeIntroMs > 0")
+        if brief is not None and (not brief.get("canPre") or brief_max_overlap <= 0):
+            errors.append("mixMode=intro requires editorialBrief.canPre=true and maxOverlapMs > 0")
+    if decision == "speak" and mix_mode == "outro":
+        if not spec.get("prevTrack") or safe_outro_ms <= 0:
+            errors.append("mixMode=outro requires audible prevTrack and safeOutroMs > 0")
+        if brief is not None and not brief.get("canBack"):
+            errors.append("mixMode=outro requires editorialBrief.canBack=true")
+    if decision == "speak" and mix_mode == "bed":
+        allowed_modes = brief.get("allowedMixModes") if brief is not None else None
+        if allowed_modes is not None and "bed" not in allowed_modes:
+            errors.append("mixMode=bed is not permitted by editorialBrief.allowedMixModes")
 
     if decision == "speak" and transition == "preannounce":
         if not spec.get("nextTrack"):
@@ -215,6 +254,8 @@ def validate_slot_output(slot_out: Any, spec: dict[str, Any]) -> list[str]:
             errors.append("under_last_line requires audible nextTrack and safeIntroMs > 0")
         if brief is not None and (not brief.get("canPre") or brief_max_overlap <= 0):
             errors.append("under_last_line requires editorialBrief.canPre=true and maxOverlapMs > 0")
+        if req_overlap is None or (isinstance(req_overlap, int) and not isinstance(req_overlap, bool) and req_overlap <= 0):
+            errors.append("under_last_line requires positive requestedOverlapMs")
 
     if brief is not None and "storyThread" in slot_out:
         st = slot_out.get("storyThread")
@@ -1290,14 +1331,41 @@ def ensure_editorial_sheet(
     }
 
 
-def _is_blocking_audible_event(ev: dict[str, Any]) -> bool:
+def is_parallel_ambient_b_event(
+    ev: dict[str, Any],
+    *,
+    has_following_active_event: bool = True,
+) -> bool:
     """
-    True audible adjacency rule (Editorial v4):
+    Single unified B-event role classifier shared by deepseek_editor AND production_mixer (D2 Case 4):
+    - Non-exclusive ambient room-tone (`intentionalRoomTone=True`, NOT `stinger`/`exclusive`/`timeAnnouncement`/`tailBalance`)
+      running between events (or explicitly marked `parallel=True`) is a PARALLEL ambient layer:
+      it does NOT block music adjacency and does NOT advance the main foreground timeline cursor.
+    - Stingers, time announcements, exclusive packaging, tail-balance pads, end-of-day room tone,
+      and legacy `{}` B events with unknown role are conservatively EXCLUSIVE (advance cursor & block adjacency).
+    """
+    if ev.get("kind") != "B":
+        return False
+    try:
+        bdir = json.loads(ev.get("direction_json") or "{}")
+    except Exception:
+        bdir = {}
+    if not isinstance(bdir, dict):
+        return False
+    if bdir.get("stinger") or bdir.get("exclusive") or bdir.get("timeAnnouncement") or bdir.get("tailBalance"):
+        return False
+    if bdir.get("parallel") is True:
+        return True
+    return bool(bdir.get("intentionalRoomTone")) and has_following_active_event
+
+
+def _is_blocking_audible_event(ev: dict[str, Any], *, has_following_active_event: bool = True) -> bool:
+    """
+    True audible adjacency rule shared by editor & mixer (D2 Case 4):
     - Music ('M') is not a blocker (it is the target neighbor).
     - Another speech/special slot ('L', 'P') blocks music adjacency.
-    - Exclusive B-events (stingers, time announcements, exclusive packaging) block adjacency.
-    - Ambient underlying room-tone beds (intentionalRoomTone=True without stinger/exclusive/timeAnnouncement)
-      do NOT block music adjacency.
+    - Exclusive B-events (stingers, time announcements, exclusive packaging, legacy empty B) block adjacency.
+    - Parallel ambient room-tone beds do NOT block music adjacency.
     """
     kind = ev.get("kind")
     if kind == "M":
@@ -1305,26 +1373,17 @@ def _is_blocking_audible_event(ev: dict[str, Any]) -> bool:
     if kind in ("L", "P"):
         return True
     if kind == "B":
-        try:
-            bdir = json.loads(ev.get("direction_json") or "{}")
-        except Exception:
-            bdir = {}
-        is_ambient_bed = (
-            bool(bdir.get("intentionalRoomTone"))
-            and not bdir.get("stinger")
-            and not bdir.get("exclusive")
-            and not bdir.get("timeAnnouncement")
-        )
-        return not is_ambient_bed
+        return not is_parallel_ambient_b_event(ev, has_following_active_event=has_following_active_event)
     return True
 
 
-def _find_audible_neighbors(
+def find_audible_neighbors(
     events: list[dict[str, Any]],
     idx: int,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
     """
-    Find strictly audible adjacent previous/next music events around events[idx],
+    Unified audible adjacency resolver shared between deepseek_editor and production_mixer.
+    Finds strictly audible adjacent previous/next music events around events[idx],
     plus whether the next two audible events form an uninterrupted distinct music pair.
     """
     prev_m: dict[str, Any] | None = None
@@ -1332,7 +1391,7 @@ def _find_audible_neighbors(
         if events[j]["kind"] == "M":
             prev_m = events[j]
             break
-        if _is_blocking_audible_event(events[j]):
+        if _is_blocking_audible_event(events[j], has_following_active_event=True):
             break
 
     next_m: dict[str, Any] | None = None
@@ -1342,7 +1401,8 @@ def _find_audible_neighbors(
             next_m = events[j]
             next_m_idx = j
             break
-        if _is_blocking_audible_event(events[j]):
+        has_more = any(events[k]["kind"] in ("M", "L", "P") for k in range(j + 1, len(events)))
+        if _is_blocking_audible_event(events[j], has_following_active_event=has_more):
             break
 
     pair_verified = False
@@ -1352,10 +1412,14 @@ def _find_audible_neighbors(
                 if events[k].get("track_id") != next_m.get("track_id"):
                     pair_verified = True
                 break
-            if _is_blocking_audible_event(events[k]):
+            has_more = any(events[m]["kind"] in ("M", "L", "P") for m in range(k + 1, len(events)))
+            if _is_blocking_audible_event(events[k], has_following_active_event=has_more):
                 break
 
     return prev_m, next_m, pair_verified
+
+
+_find_audible_neighbors = find_audible_neighbors
 
 
 def _extract_memory_entries(slot_out: dict[str, Any]) -> list[str]:
@@ -2112,6 +2176,8 @@ def generate_scripts_for_day_plan(
             dir_payload["decision"] = out.get("decision", "speak")
             if out.get("transition"):
                 dir_payload["transition"] = out["transition"]
+            if out.get("mixMode"):
+                dir_payload["mixMode"] = out["mixMode"]
             if out.get("requestedOverlapMs") is not None:
                 dir_payload["requestedOverlapMs"] = int(out["requestedOverlapMs"])
             if "storyThread" in out:
