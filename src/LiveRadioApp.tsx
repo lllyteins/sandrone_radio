@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  computeCycleAwareBehindMs,
   computeLiveTargetSec,
   decideDriftAction,
+  resolveDualTrackDisplay,
   syncLiveClock,
   type LiveCueItem,
+  type LiveMixWindow,
   type LiveNowResponse,
   type LivePublicEvent,
   type LiveScheduleResponse,
@@ -148,7 +151,9 @@ export function LiveRadioApp() {
 
   const [nowMeta, setNowMeta] = useState<LiveNowResponse | null>(null);
   const [scheduleEvents, setScheduleEvents] = useState<LivePublicEvent[]>([]);
+  const [mixWindows, setMixWindows] = useState<LiveMixWindow[]>([]);
   const [cues, setCues] = useState<LiveCueItem[]>([]);
+  const replayCycleIdRef = useRef<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isReplay, setIsReplay] = useState(false);
@@ -258,8 +263,11 @@ export function LiveRadioApp() {
         return;
       }
       cueBackoffUntilMsRef.current = 0;
-      cuesCoveredFromMsRef.current = typeof res.fromMs === 'number' ? res.fromMs : fromMs;
-      cuesCoveredUntilMsRef.current = res.toMs;
+      const effFrom = typeof res.fromMs === 'number' ? res.fromMs : fromMs;
+      // Guard against toMs < fromMs or stale-cycle empty-polling loop (E3)
+      const effTo = Math.max(res.toMs, effFrom, centerMs + 5_000);
+      cuesCoveredFromMsRef.current = effFrom;
+      cuesCoveredUntilMsRef.current = effTo;
       setCues(res.cues);
     } catch {
       // Bounded backoff (2.5s) on transient cue fetch errors so slow networks don't hammer /cues every second
@@ -279,16 +287,21 @@ export function LiveRadioApp() {
     const allItems: LivePublicEvent[] = [];
     let cursor: number | null = 0;
     let guard = 0;
+    let latestMixWindows: LiveMixWindow[] = [];
     while (cursor !== null && guard < 20) {
       guard += 1;
       const page: LiveScheduleResponse = await fetchJson<LiveScheduleResponse>(
         `/api/v1/schedule?day=${encodeURIComponent(serviceDate)}&rev=${encodeURIComponent(rev)}&cursor=${cursor}&limit=100`
       );
       allItems.push(...page.items);
+      if (Array.isArray(page.mixWindows)) {
+        latestMixWindows = page.mixWindows;
+      }
       cursor = page.nextCursor;
     }
     if (activeProgrammeKeyRef.current === reqKey) {
       setScheduleEvents(allItems);
+      setMixWindows(latestMixWindows);
     }
   }, []);
 
@@ -318,6 +331,12 @@ export function LiveRadioApp() {
         activeProgrammeKeyRef.current = compositeKey;
 
         setNowMeta(data);
+        if (Array.isArray(data.mixWindows) && data.mixWindows.length > 0) {
+          setMixWindows((prev) => (prev.length > 0 ? prev : data.mixWindows ?? []));
+        }
+        if (!isReplayRef.current && data.cycleId) {
+          replayCycleIdRef.current = data.cycleId;
+        }
         setErrorMessage(null);
 
         if (data.mode !== 'offline' && data.dayStartMs !== null && data.revision) {
@@ -856,17 +875,23 @@ export function LiveRadioApp() {
     [liveDataset, audioTimeMs]
   );
 
+  const isShortLoop = (nowMeta?.durationMs ?? 0) > 0 && (nowMeta?.durationMs ?? 0) < 86_000_000;
+  const dualTrack = useMemo(
+    () =>
+      resolveDualTrackDisplay(
+        scheduleEvents,
+        mixWindows.length > 0 ? mixWindows : (nowMeta?.mixWindows ?? []),
+        audioTimeMs,
+        { isShortLoop }
+      ),
+    [scheduleEvents, mixWindows, nowMeta?.mixWindows, audioTimeMs, isShortLoop]
+  );
+
   const currentPublicEvent =
-    scheduleEvents.find((e) => audioTimeMs >= e.startMs && audioTimeMs < e.endMs) ??
-    nowMeta?.current ??
-    null;
-  const currentIdx = currentPublicEvent
-    ? scheduleEvents.findIndex((e) => e.id === currentPublicEvent.id)
-    : -1;
+    dualTrack.foregroundEvent ?? (scheduleEvents.length === 0 ? (nowMeta?.current ?? null) : null);
+  // Strictly use schedule-derived nextEvent (or null at end of 24h day) — NEVER fall back to stale initial /now.next!
   const nextPublicEvent =
-    currentIdx >= 0 && currentIdx + 1 < scheduleEvents.length
-      ? scheduleEvents[currentIdx + 1]
-      : nowMeta?.next ?? null;
+    scheduleEvents.length > 0 ? dualTrack.nextEvent : (nowMeta?.next ?? null);
 
   // Refresh schedule when crossing event boundary so newly-past cards receive spokenLines
   useEffect(() => {
@@ -879,7 +904,13 @@ export function LiveRadioApp() {
     }
   }, [currentPublicEvent?.id, fetchAllSchedulePages]);
 
-  const behindMs = Math.max(0, liveClockMs - audioTimeMs);
+  const behindMs = computeCycleAwareBehindMs(
+    liveClockMs,
+    audioTimeMs,
+    nowMeta?.durationMs ?? 0,
+    nowMeta?.cycleId,
+    replayCycleIdRef.current
+  );
 
   // True Asia/Shanghai station clock from server dayStartMs + audioTimeMs (never hardcoded 23:12:45!)
   const stationEpochMs =
@@ -968,6 +999,9 @@ export function LiveRadioApp() {
                 isPlaying={isPlaying}
                 currentEvent={currentPublicEvent}
                 nextEvent={nextPublicEvent}
+                musicBedLabel={dualTrack.musicBedLabel}
+                trackElapsedMs={dualTrack.trackElapsedMs}
+                trackDurationMs={dualTrack.trackDurationMs}
                 currentTimeMs={audioTimeMs}
                 maxSeekMs={liveClockMs}
                 durationMs={nowMeta?.durationMs ?? 0}

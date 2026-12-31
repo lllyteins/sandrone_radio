@@ -24,7 +24,15 @@ from .db import connect_db, db_session, init_db
 from .deepseek_editor import find_audible_neighbors, is_parallel_ambient_b_event
 from .mixer import build_demo_90s_broadcast
 from .scanner import measure_loudness, probe_audio, sha256_file
-from .scheduler import SAMPLE_RATE_48K, compute_service_day_bounds
+from .scheduler import (
+    ARTIST_COOLDOWN_MS,
+    RECORDING_COOLDOWN_MS,
+    SAMPLE_RATE_48K,
+    WORK_COOLDOWN_MS,
+    _daypart_matches,
+    compute_service_day_bounds,
+    daypart_for_minute,
+)
 
 
 class DiskSpaceError(RuntimeError):
@@ -1459,6 +1467,166 @@ def _decode_to_pcm_s16le_48k_stereo(path: Path, max_samples: int) -> bytes:
     return raw + bytes(expected_bytes - len(raw))
 
 
+def _load_recent_cooldown_maps(
+    conn: Any,
+    service_date: str,
+    day_start_ms: int,
+) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Load recording/work/artist cooldown timestamps from play_history and previous published day."""
+    from datetime import timedelta as _td
+
+    last_rec: dict[str, int] = {}
+    last_work: dict[str, int] = {}
+    last_artist: dict[str, int] = {}
+    for h in conn.execute(
+        "SELECT recording_key, work_key, artist, played_at_ms FROM play_history WHERE played_at_ms >= ? AND played_at_ms < ?",
+        (day_start_ms - RECORDING_COOLDOWN_MS, day_start_ms),
+    ).fetchall():
+        ts = int(h["played_at_ms"])
+        last_rec[h["recording_key"]] = max(last_rec.get(h["recording_key"], -10**15), ts)
+        last_work[h["work_key"]] = max(last_work.get(h["work_key"], -10**15), ts)
+        last_artist[h["artist"]] = max(last_artist.get(h["artist"], -10**15), ts)
+
+    prev_date = (datetime.strptime(service_date, "%Y-%m-%d") - _td(days=1)).strftime("%Y-%m-%d")
+    prev_pub = conn.execute(
+        "SELECT revision, day_start_ms FROM published_days WHERE service_date = ?",
+        (prev_date,),
+    ).fetchone()
+    if prev_pub:
+        p_start = int(prev_pub["day_start_ms"])
+        for pev in conn.execute(
+            """
+            SELECT pe.start_sample, t.recording_key, t.work_key, t.artist
+            FROM plan_events pe JOIN tracks t ON t.id = pe.track_id
+            WHERE pe.service_date = ? AND pe.revision = ? AND pe.kind = 'M'
+            """,
+            (prev_date, prev_pub["revision"]),
+        ).fetchall():
+            ts = p_start + (int(pev["start_sample"]) * 1000) // SAMPLE_RATE_48K
+            if day_start_ms - RECORDING_COOLDOWN_MS <= ts < day_start_ms:
+                last_rec[pev["recording_key"]] = max(last_rec.get(pev["recording_key"], -10**15), ts)
+                last_work[pev["work_key"]] = max(last_work.get(pev["work_key"], -10**15), ts)
+                last_artist[pev["artist"]] = max(last_artist.get(pev["artist"], -10**15), ts)
+    return last_rec, last_work, last_artist
+
+
+def _select_policy_compliant_fillers(
+    *,
+    deficit_samples: int,
+    base_end_sample: int,
+    day_start_ms: int,
+    pool_fillers: list[dict[str, Any]],
+    active_events: list[dict[str, Any]],
+    tracks_by_id: dict[str, dict[str, Any]],
+    music_root: Path,
+    last_rec_ms: dict[str, int],
+    last_work_ms: dict[str, int],
+    last_artist_ms: dict[str, int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """
+    E2 #3 Policy-Compliant Filler Selector:
+    Re-verifies every filler candidate against file existence, content_hash, allowed_dayparts
+    at the actual insertion time, and recording/work/artist cooldowns (including all already-scheduled
+    music in this plan + play_history + yesterday's published day). NEVER replays recently aired tracks
+    or violates allowed_dayparts!
+    """
+    # Seed same-day cooldowns from already-scheduled music events
+    rec_ms = dict(last_rec_ms)
+    work_ms = dict(last_work_ms)
+    artist_ms = dict(last_artist_ms)
+    used_tids: set[str] = set()
+    for ev in active_events:
+        if ev["kind"] == "M" and ev.get("track_id"):
+            tid = str(ev["track_id"])
+            used_tids.add(tid)
+            tr = tracks_by_id.get(tid) or {}
+            ev_ts = day_start_ms + (int(ev.get("start_sample") or 0) * 1000) // SAMPLE_RATE_48K
+            if tr.get("recording_key"):
+                rec_ms[tr["recording_key"]] = max(rec_ms.get(tr["recording_key"], -10**15), ev_ts)
+            if tr.get("work_key"):
+                work_ms[tr["work_key"]] = max(work_ms.get(tr["work_key"], -10**15), ev_ts)
+            if tr.get("artist"):
+                artist_ms[tr["artist"]] = max(artist_ms.get(tr["artist"], -10**15), ev_ts)
+
+    chosen_events: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+    rejected_log: list[dict[str, Any]] = []
+    rem = deficit_samples
+    cur_sample = base_end_sample
+    filler_idx = 0
+
+    for cand in pool_fillers:
+        if rem <= 0:
+            break
+        cid = str(cand["id"])
+        c_dur = int(cand["duration_samples_48k"])
+        if c_dur <= 0 or c_dur > rem:
+            rejected_log.append({"trackId": cid, "reason": "duration_exceeds_deficit"})
+            continue
+
+        cur_sec = cur_sample // SAMPLE_RATE_48K
+        cur_min = int((cur_sec // 60) % 1440)
+        cur_dp = daypart_for_minute(cur_min)
+        cur_ms = day_start_ms + (cur_sample * 1000) // SAMPLE_RATE_48K
+
+        if not _daypart_matches(cand.get("allowed_dayparts") or [], cur_dp):
+            rejected_log.append({"trackId": cid, "reason": f"daypart_forbidden:{cur_dp}"})
+            continue
+        if cid in used_tids or (cur_ms - rec_ms.get(cand["recording_key"], -10**15)) < RECORDING_COOLDOWN_MS:
+            rejected_log.append({"trackId": cid, "reason": "recording_cooldown_violation"})
+            continue
+        if (cur_ms - work_ms.get(cand["work_key"], -10**15)) < WORK_COOLDOWN_MS:
+            rejected_log.append({"trackId": cid, "reason": "work_cooldown_violation"})
+            continue
+        if (cur_ms - artist_ms.get(cand["artist"], -10**15)) < ARTIST_COOLDOWN_MS:
+            rejected_log.append({"trackId": cid, "reason": "artist_cooldown_violation"})
+            continue
+
+        tfile = music_root / cand["rel_path"]
+        if not tfile.is_file():
+            rejected_log.append({"trackId": cid, "reason": "file_missing"})
+            continue
+        if cand.get("content_hash") and sha256_file(tfile) != cand["content_hash"]:
+            rejected_log.append({"trackId": cid, "reason": "content_hash_mismatch"})
+            continue
+
+        filler_idx += 1
+        ev_id = f"M-fill-{filler_idx:03d}"
+        chosen_events.append(
+            {
+                "event_id": ev_id,
+                "kind": "M",
+                "daypart": cur_dp,
+                "title": cand["title"],
+                "subtitle": cand["artist"],
+                "track_id": cid,
+                "start_sample": cur_sample,
+                "end_sample": cur_sample + c_dur,
+                "overlap_intro_ms": 0,
+                "teaser": None,
+                "direction_json": json.dumps({"balancedFiller": True}),
+                "is_special": 0,
+            }
+        )
+        decisions.append(
+            {
+                "eventId": ev_id,
+                "action": "balanced_filler_track",
+                "trackId": cid,
+                "daypart": cur_dp,
+                "samples": c_dur,
+            }
+        )
+        used_tids.add(cid)
+        rec_ms[cand["recording_key"]] = cur_ms
+        work_ms[cand["work_key"]] = cur_ms
+        artist_ms[cand["artist"]] = cur_ms
+        cur_sample += c_dur
+        rem -= c_dur
+
+    return chosen_events, decisions, rem, rejected_log
+
+
 def render_plan_streaming_m4a(
     config: RadioConfig,
     service_date: str,
@@ -1470,6 +1638,8 @@ def render_plan_streaming_m4a(
     lease_job: Any | None = None,
     run_id: str | None = None,
     allow_short_test: bool = False,
+    max_room_tone_ms: int = 2000,
+    strict_tolerance: bool = False,
 ) -> RenderPlanResult:
     """
     Stream-render a scheduled day_plan into continuous 48kHz stereo PCM -> single-pass
@@ -1527,9 +1697,13 @@ def render_plan_streaming_m4a(
         tracks_by_id = {
             r["id"]: dict(r)
             for r in conn.execute(
-                "SELECT id, rel_path, title, artist, content_hash, intro_safe_ms, safe_outro_ms, safety_reviewed FROM tracks"
+                "SELECT id, recording_key, work_key, rel_path, title, artist, content_hash, intro_safe_ms, safe_outro_ms, safety_reviewed FROM tracks"
             ).fetchall()
         }
+        day_start_ms_for_bal, _, _ = compute_service_day_bounds(service_date, plan["timezone"])
+        hist_rec_ms, hist_work_ms, hist_artist_ms = _load_recent_cooldown_maps(
+            conn, service_date, day_start_ms_for_bal
+        )
         approved_beds = []
         for br in conn.execute(
             "SELECT * FROM music_beds WHERE approved = 1 AND is_vocal = 0 ORDER BY bed_id ASC"
@@ -1668,7 +1842,15 @@ def render_plan_streaming_m4a(
             music_root=music_root,
         )
 
-        # Rebalance compiled 48kHz timeline to exact target service-day duration for production renders
+        # Rebalance compiled 48kHz timeline to exact target service-day duration for production renders (E2 #2-#4)
+        timeline_audit: dict[str, Any] = {
+            "plannedSamples48k": int(plan["total_duration_samples_48k"] or 0),
+            "initialCompiledSamples48k": int(compiled["totalSamples"]),
+            "roomToneMsUsed": 0,
+            "rejectedFillers": [],
+            "driftEvents": [],
+        }
+
         if not is_audition:
             _, _, day_target_samples = compute_service_day_bounds(service_date, plan["timezone"])
             target_day_samples = int(plan["total_duration_samples_48k"]) if allow_short_test else day_target_samples
@@ -1676,47 +1858,29 @@ def render_plan_streaming_m4a(
 
             if deficit != 0:
                 bal_events = list(events)
-                used_tids = {e.get("track_id") for e in bal_events if e["kind"] == "M" and e.get("track_id")}
-                filler_idx = 0
                 extra_decisions: list[dict[str, Any]] = []
 
                 if deficit > 0 and pool_fillers:
-                    ordered_fillers = [f for f in pool_fillers if f["id"] not in used_tids] + [
-                        f for f in pool_fillers if f["id"] in used_tids
-                    ]
-                    for cand in ordered_fillers:
-                        c_dur = int(cand["duration_samples_48k"])
-                        if c_dur <= 0 or c_dur > deficit:
-                            continue
-                        tfile = music_root / cand["rel_path"]
-                        if not tfile.is_file():
-                            continue
-                        filler_idx += 1
-                        bal_events.append(
-                            {
-                                "event_id": f"M-fill-{filler_idx:03d}",
-                                "kind": "M",
-                                "title": cand["title"],
-                                "subtitle": cand["artist"],
-                                "track_id": cand["id"],
-                                "start_sample": 0,
-                                "end_sample": c_dur,
-                                "overlap_intro_ms": 0,
-                                "teaser": None,
-                                "direction_json": "{}",
-                                "is_special": 0,
-                            }
-                        )
-                        deficit -= c_dur
-                        extra_decisions.append(
-                            {"eventId": f"M-fill-{filler_idx:03d}", "action": "balanced_filler_track", "samples": c_dur}
-                        )
-                        if deficit <= 0:
-                            break
+                    chosen_fills, fill_decs, deficit, rejected_fills = _select_policy_compliant_fillers(
+                        deficit_samples=deficit,
+                        base_end_sample=int(compiled["totalSamples"]),
+                        day_start_ms=day_start_ms_for_bal,
+                        pool_fillers=pool_fillers,
+                        active_events=bal_events,
+                        tracks_by_id=tracks_by_id,
+                        music_root=music_root,
+                        last_rec_ms=hist_rec_ms,
+                        last_work_ms=hist_work_ms,
+                        last_artist_ms=hist_artist_ms,
+                    )
+                    bal_events.extend(chosen_fills)
+                    extra_decisions.extend(fill_decs)
+                    timeline_audit["rejectedFillers"] = rejected_fills
 
                 if deficit > 0:
+                    max_rt_samples = (max(0, int(max_room_tone_ms)) * SAMPLE_RATE_48K) // 1000
                     rt_asset = _resolve_b_asset_path(config, {"intentionalRoomTone": True})
-                    if rt_asset is not None:
+                    if rt_asset is not None and deficit <= max_rt_samples:
                         bal_events.append(
                             {
                                 "event_id": "B-balance-tail",
@@ -1732,15 +1896,26 @@ def render_plan_streaming_m4a(
                                 "is_special": 0,
                             }
                         )
+                        rt_ms = (deficit * 1000) // SAMPLE_RATE_48K
+                        timeline_audit["roomToneMsUsed"] = rt_ms
                         extra_decisions.append(
-                            {"eventId": "B-balance-tail", "action": "balanced_room_tone_tail", "samples": deficit}
+                            {"eventId": "B-balance-tail", "action": "balanced_room_tone_tail", "samples": deficit, "ms": rt_ms}
                         )
                         deficit = 0
                     elif abs(deficit) > (250 * SAMPLE_RATE_48K) // 1000:
+                        rej_summary = ", ".join(
+                            f"{r['trackId']}:{r['reason']}" for r in timeline_audit["rejectedFillers"][:6]
+                        )
+                        cap_note = (
+                            f"room_tone_cap_exceeded(need={deficit / SAMPLE_RATE_48K:.2f}s>cap={max_room_tone_ms / 1000.0:.2f}s)"
+                            if rt_asset is not None
+                            else "no_room_tone_asset"
+                        )
                         raise PreflightBlockedError(
                             [
                                 f"Compiled production timeline is short by {deficit / SAMPLE_RATE_48K:.2f}s "
-                                f"(target={target_day_samples / SAMPLE_RATE_48K:.2f}s) and no compliant filler track or loopable room_tone is available"
+                                f"(target={target_day_samples / SAMPLE_RATE_48K:.2f}s); {cap_note}; "
+                                f"rejected_fillers=[{rej_summary}]"
                             ]
                         )
 
@@ -1769,6 +1944,38 @@ def render_plan_streaming_m4a(
                     music_root=music_root,
                 )
                 compiled["mixDecisions"].extend(extra_decisions)
+
+        # E2 #2: Record planned vs actual drift & enforce toleranceMs on exact-time anchors / strict_tolerance
+        planned_by_id = {e["event_id"]: e for e in events}
+        tolerance_violations: list[str] = []
+        for mev in compiled["manifestEvents"]:
+            pev = planned_by_id.get(mev["id"])
+            if not pev:
+                continue
+            planned_ms = (int(pev["start_sample"]) * 1000) // SAMPLE_RATE_48K
+            actual_ms = int(mev["startMs"])
+            drift_ms = actual_ms - planned_ms
+            if drift_ms != 0:
+                p_budget = json.loads(pev.get("budget_json") or "{}")
+                tol_ms = p_budget.get("toleranceMs")
+                exceeded = tol_ms is not None and abs(drift_ms) > int(tol_ms)
+                timeline_audit["driftEvents"].append(
+                    {
+                        "eventId": mev["id"],
+                        "plannedStartMs": planned_ms,
+                        "actualStartMs": actual_ms,
+                        "driftMs": drift_ms,
+                        "toleranceMs": tol_ms,
+                        "exceeded": exceeded,
+                    }
+                )
+                if exceeded and (strict_tolerance or bool(p_budget.get("exactTimeAllowed"))):
+                    tolerance_violations.append(
+                        f"Event {mev['id']} drifted {drift_ms}ms > toleranceMs {tol_ms}ms"
+                    )
+        if tolerance_violations and not is_audition:
+            raise PreflightBlockedError(tolerance_violations)
+        timeline_audit["finalCompiledSamples48k"] = int(compiled["totalSamples"])
 
         cues_out = compiled["cues"]
         manifest_events = compiled["manifestEvents"]
@@ -1868,6 +2075,7 @@ def render_plan_streaming_m4a(
                     "voiceDependencies": voice_dependencies,
                     "mixWindows": mix_windows,
                     "mixDecisions": mix_decisions,
+                    "timelineAudit": timeline_audit,
                     "events": manifest_events,
                 },
                 ensure_ascii=False,
