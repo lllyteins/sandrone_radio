@@ -237,7 +237,7 @@ def test_iter11_e05_v3_per_line_fact_attribution(tmp_path: Path) -> None:
                                     "displayText": "名单里还有一支哨笛，这首我想听完。",
                                     "ttsText": "名单里还有一支哨笛，这首我想听完。",
                                     "factIds": ["B.f9"],
-                                    "pauseAfterMs": 420,
+                                    "pauseAfterMs": 0,
                                 },
                             ],
                             "requestedOverlapMs": 0,

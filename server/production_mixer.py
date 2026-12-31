@@ -356,17 +356,19 @@ def preflight_production_plan(
         for l in lines:
             lines_by_ev.setdefault(l["event_id"], []).append(l)
 
+        # Unified read-only script readiness check (G2: shared with editor/voice/worker)
+        from .deepseek_editor import assess_script_readiness
+        script_readiness = assess_script_readiness(conn, service_date, revision)
+        for bad in script_readiness["invalidSlots"]:
+            reasons.append(f"Spoken event {bad['slotId']} failed editorial validation ({','.join(bad['reasons'])})")
+        for miss_id in script_readiness["missingSlots"]:
+            reasons.append(f"Spoken event {miss_id} has no lines and is not explicit music_only")
+
         for ev in events:
             if ev["kind"] not in ("L", "P"):
                 continue
             ev_lines = lines_by_ev.get(ev["event_id"], [])
-            direction = json.loads(ev.get("direction_json") or "{}")
             if not ev_lines:
-                # Only allowed if explicitly marked music_only (and NOT validation-failed degradation)
-                if direction.get("validationFailed"):
-                    reasons.append(f"Spoken event {ev['event_id']} failed editorial validation")
-                elif not direction.get("degradedFallback") and direction.get("decision") != "music_only":
-                    reasons.append(f"Spoken event {ev['event_id']} has no lines and is not explicit music_only")
                 continue
             has_playable_content = True
             for l in ev_lines:
@@ -1282,6 +1284,90 @@ def _verify_broadcast_artifact(
     return manifest
 
 
+def _verify_frozen_voice_dependencies(
+    conn: Any,
+    config: RadioConfig,
+    manifest: dict[str, Any],
+) -> None:
+    """Verify every frozen voiceDependency in manifest against local tts_reviews & WAV SHA."""
+    voice_deps = manifest.get("voiceDependencies") or []
+    if not voice_deps:
+        return
+    from .tts_exchange import verify_take_local_approval
+
+    dep_errors: list[str] = []
+    for dep in voice_deps:
+        ck = dep.get("cacheKey")
+        wrel = dep.get("wavRelPath")
+        frozen_sha = dep.get("wavSha")
+        if not ck:
+            dep_errors.append(f"Missing cacheKey in manifest voiceDependencies for {dep.get('lineId')}")
+            continue
+        ok_rev, rev_reason = verify_take_local_approval(conn, config.state_dir, ck, wrel)
+        if not ok_rev:
+            dep_errors.append(f"Voice dependency {dep.get('lineId')} failed approval re-check ({rev_reason})")
+        elif frozen_sha and wrel and (config.state_dir / wrel).is_file():
+            actual_sha = sha256_file(config.state_dir / wrel)
+            if actual_sha != frozen_sha:
+                dep_errors.append(f"Voice dependency {dep.get('lineId')} WAV SHA changed since render")
+    if dep_errors:
+        raise PreflightBlockedError(dep_errors)
+
+
+def _sync_aired_play_history(
+    conn: Any,
+    service_date: str,
+    revision: str,
+    manifest: dict[str, Any],
+    now_ms: int,
+) -> None:
+    """
+    Sync play_history using actual COMPILED audioStartMs/startMs from the effective manifest:
+    - Preserves already-aired entries (played_at_ms <= now_ms) from prior revision on the same day
+      that occurred before a mid-day switch (does not wipe already-played facts).
+    - Removes unplayed future placeholders (played_at_ms > now_ms).
+    - Inserts only music events from the effective manifest whose compiled audioStartMs <= now_ms.
+    """
+    conn.execute("DELETE FROM play_history WHERE service_date = ? AND played_at_ms > ?", (service_date, now_ms))
+    day_start_ms = int(manifest.get("dayStartMs") or 0)
+    ev_track_map: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(
+        """
+        SELECT pe.event_id, pe.track_id, t.recording_key, t.work_key, t.artist
+        FROM plan_events pe
+        JOIN tracks t ON t.id = pe.track_id
+        WHERE pe.service_date = ? AND pe.revision = ? AND pe.kind = 'M'
+        """,
+        (service_date, revision),
+    ).fetchall():
+        ev_track_map[row["event_id"]] = dict(row)
+
+    existing_keys = {
+        (r["track_id"], int(r["played_at_ms"]))
+        for r in conn.execute(
+            "SELECT track_id, played_at_ms FROM play_history WHERE service_date = ?",
+            (service_date,),
+        ).fetchall()
+    }
+    for mev in manifest.get("events") or []:
+        if mev.get("kind") != "M":
+            continue
+        tr = ev_track_map.get(mev.get("id") or "")
+        if not tr:
+            continue
+        compiled_offset_ms = int(mev.get("audioStartMs", mev.get("startMs", 0)))
+        played_at = day_start_ms + compiled_offset_ms
+        if played_at <= now_ms and (tr["track_id"], played_at) not in existing_keys:
+            conn.execute(
+                """
+                INSERT INTO play_history (track_id, recording_key, work_key, artist, service_date, played_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (tr["track_id"], tr["recording_key"], tr["work_key"], tr["artist"], service_date, played_at),
+            )
+            existing_keys.add((tr["track_id"], played_at))
+
+
 def publish_revision(
     config: RadioConfig,
     service_date: str,
@@ -1320,44 +1406,28 @@ def publish_revision(
         tz_name=config.timezone,
     )
 
-    # Re-verify every frozen voiceDependency (and active plan_lines) against local tts_reviews BEFORE switching pointer!
-    if strict_production_qc and mode == "live":
-        from .tts_exchange import verify_take_local_approval
-
-        voice_deps = manifest.get("voiceDependencies") or []
+    # Re-verify every frozen voiceDependency against local tts_reviews BEFORE switching pointer!
+    if mode == "live":
         conn = connect_db(config.db_path)
         try:
-            dep_errors: list[str] = []
-            for dep in voice_deps:
-                ck = dep.get("cacheKey")
-                wrel = dep.get("wavRelPath")
-                frozen_sha = dep.get("wavSha")
-                if not ck:
-                    dep_errors.append(f"Missing cacheKey in manifest voiceDependencies for {dep.get('lineId')}")
-                    continue
-                ok_rev, rev_reason = verify_take_local_approval(conn, config.state_dir, ck, wrel)
-                if not ok_rev:
-                    dep_errors.append(f"Voice dependency {dep.get('lineId')} failed approval re-check ({rev_reason})")
-                elif frozen_sha and wrel and (config.state_dir / wrel).is_file():
-                    actual_sha = sha256_file(config.state_dir / wrel)
-                    if actual_sha != frozen_sha:
-                        dep_errors.append(f"Voice dependency {dep.get('lineId')} WAV SHA changed since render")
-            if dep_errors:
-                raise PreflightBlockedError(dep_errors)
+            _verify_frozen_voice_dependencies(conn, config, manifest)
         finally:
             conn.close()
 
     now_iso = datetime.now(timezone.utc).isoformat()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
     with db_session(config.db_path) as conn:
         if lease_job is not None:
             from .jobs import assert_job_lease_in_conn
             assert_job_lease_in_conn(conn, lease_job)
+        if mode == "live":
+            _verify_frozen_voice_dependencies(conn, config, manifest)
         prev = conn.execute(
             "SELECT * FROM published_days WHERE service_date = ?",
             (service_date,),
         ).fetchone()
-        if prev:
+        if prev and prev["revision"] != revision:
             conn.execute(
                 """
                 INSERT INTO published_history (
@@ -1416,31 +1486,7 @@ def publish_revision(
             "UPDATE day_plans SET status = 'published', updated_at = ? WHERE service_date = ? AND revision = ?",
             (now_iso, service_date, revision),
         )
-
-        # Distinguish actual aired play_history from future published schedule placeholders:
-        # Never mark unplayed future slots as already played; scheduler.py projects published plan_events separately.
-        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        conn.execute("DELETE FROM play_history WHERE service_date = ? AND played_at_ms > ?", (service_date, now_ms))
-        ev_rows = conn.execute(
-            """
-            SELECT pe.track_id, pe.start_sample, t.recording_key, t.work_key, t.artist
-            FROM plan_events pe
-            JOIN tracks t ON t.id = pe.track_id
-            WHERE pe.service_date = ? AND pe.revision = ? AND pe.kind = 'M'
-            """,
-            (service_date, revision),
-        ).fetchall()
-        day_start_ms = int(manifest["dayStartMs"])
-        for er in ev_rows:
-            played_at = day_start_ms + (int(er["start_sample"]) * 1000) // SAMPLE_RATE_48K
-            if played_at <= now_ms:
-                conn.execute(
-                    """
-                    INSERT INTO play_history (track_id, recording_key, work_key, artist, service_date, played_at_ms)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (er["track_id"], er["recording_key"], er["work_key"], er["artist"], service_date, played_at),
-                )
+        _sync_aired_play_history(conn, service_date, revision, manifest, now_ms)
 
     return {
         "serviceDate": service_date,
@@ -1454,60 +1500,168 @@ def rollback_service_date(
     config: RadioConfig,
     service_date: str,
     strict_production_qc: bool = True,
+    lease_job: Any | None = None,
+    expected_current_revision: str | None = None,
+    target_revision: str | None = None,
 ) -> dict[str, Any]:
-    """Atomically roll back published_days after verifying full production QC of prior revision."""
+    """
+    Atomically roll back published_days to the prior verified revision (G1):
+    - Supports manual calls (lease_job=None) AND worker calls (lease_job verified in write txn).
+    - Performs slow media/checksum/QC/voiceDependency verification OUTSIDE the write transaction.
+    - Rejects rollback to any revision whose media is corrupted/missing or whose TTS review was revoked.
+    - Re-checks expectedCurrentRevision (CAS), history row, voice approvals, and lease inside a short
+      write transaction so concurrent pointer updates abort cleanly without losing history or corrupting pointer.
+    - Idempotent retry when target_revision is supplied and already active.
+    """
     init_db(config.db_path)
+
+    # Phase 1: Read-only snapshot of current pointer and target history row (outside write txn)
+    conn = connect_db(config.db_path)
+    try:
+        cur_pub = conn.execute(
+            "SELECT * FROM published_days WHERE service_date = ?",
+            (service_date,),
+        ).fetchone()
+        if not cur_pub:
+            raise ValueError(f"No published revision exists for {service_date}")
+        cur_rev = str(cur_pub["revision"])
+
+        if target_revision is not None and cur_rev == target_revision:
+            return {
+                "serviceDate": service_date,
+                "rolledBackToRevision": target_revision,
+                "alreadyAtTarget": True,
+            }
+
+        if expected_current_revision is not None and cur_rev != expected_current_revision:
+            raise PreflightBlockedError(
+                [f"Pointer changed before rollback: current={cur_rev}, expected={expected_current_revision}"]
+            )
+
+        if target_revision is not None:
+            prev = conn.execute(
+                """
+                SELECT * FROM published_history
+                WHERE service_date = ? AND revision = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (service_date, target_revision),
+            ).fetchone()
+        else:
+            prev = conn.execute(
+                """
+                SELECT * FROM published_history
+                WHERE service_date = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (service_date,),
+            ).fetchone()
+        if not prev:
+            raise ValueError(f"No prior revision available to roll back for {service_date}")
+        prev_dict = dict(prev)
+    finally:
+        conn.close()
+
+    # Phase 2: Slow artifact QC & voice approval verification OUTSIDE write transaction
+    rev_dir = config.broadcast_dir / service_date / prev_dict["revision"]
+    manifest = _verify_broadcast_artifact(
+        rev_dir,
+        service_date,
+        prev_dict["revision"],
+        strict_production_qc=strict_production_qc,
+        tz_name=config.timezone,
+    )
+    if prev_dict.get("etag") and manifest.get("etag") and str(manifest["etag"]) != str(prev_dict["etag"]):
+        raise PreflightBlockedError(
+            [f"Rollback target {prev_dict['revision']} etag mismatch: manifest={manifest['etag']} != history={prev_dict['etag']}"]
+        )
+
+    conn = connect_db(config.db_path)
+    try:
+        _verify_frozen_voice_dependencies(conn, config, manifest)
+    finally:
+        conn.close()
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    # Phase 3: Short atomic write transaction with CAS pointer check, history check, approval recheck & lease check
     with db_session(config.db_path) as conn:
         if lease_job is not None:
             from .jobs import assert_job_lease_in_conn
             assert_job_lease_in_conn(conn, lease_job)
-        prev = conn.execute(
-            """
-            SELECT * FROM published_history
-            WHERE service_date = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (service_date,),
+
+        _verify_frozen_voice_dependencies(conn, config, manifest)
+
+        still_hist = conn.execute(
+            "SELECT id, revision, etag FROM published_history WHERE id = ? AND service_date = ?",
+            (prev_dict["id"], service_date),
         ).fetchone()
-        if not prev:
-            raise ValueError(f"No prior revision available to roll back for {service_date}")
+        if not still_hist or still_hist["revision"] != prev_dict["revision"]:
+            raise PreflightBlockedError(
+                [f"Rollback history row {prev_dict['id']} changed concurrently; aborting rollback"]
+            )
 
-        rev_dir = config.broadcast_dir / service_date / prev["revision"]
-        _verify_broadcast_artifact(
-            rev_dir,
-            service_date,
-            prev["revision"],
-            strict_production_qc=strict_production_qc,
-            tz_name=config.timezone,
-        )
-
-        conn.execute(
+        cur = conn.execute(
             """
             UPDATE published_days
             SET revision = ?, mode = ?, media_rel_path = ?, manifest_rel_path = ?,
                 cues_rel_path = ?, etag = ?, duration_ms = ?, day_start_ms = ?,
                 timezone = ?, published_at = ?
-            WHERE service_date = ?
+            WHERE service_date = ? AND revision = ?
             """,
             (
-                prev["revision"],
-                prev["mode"],
-                prev["media_rel_path"],
-                prev["manifest_rel_path"],
-                prev["cues_rel_path"],
-                prev["etag"],
-                prev["duration_ms"],
-                prev["day_start_ms"],
-                prev["timezone"],
-                datetime.now(timezone.utc).isoformat(),
+                prev_dict["revision"],
+                prev_dict["mode"],
+                prev_dict["media_rel_path"],
+                prev_dict["manifest_rel_path"],
+                prev_dict["cues_rel_path"],
+                prev_dict["etag"],
+                prev_dict["duration_ms"],
+                prev_dict["day_start_ms"],
+                prev_dict["timezone"],
+                now_iso,
                 service_date,
+                cur_rev,
             ),
         )
-        conn.execute("DELETE FROM published_history WHERE id = ?", (prev["id"],))
-        return {
-            "serviceDate": service_date,
-            "rolledBackToRevision": prev["revision"],
-        }
+        if cur.rowcount != 1:
+            raise PreflightBlockedError(
+                [f"Published pointer for {service_date} changed concurrently from {cur_rev}; rollback aborted"]
+            )
+
+        conn.execute("DELETE FROM published_history WHERE id = ?", (prev_dict["id"],))
+        _sync_aired_play_history(conn, service_date, prev_dict["revision"], manifest, now_ms)
+
+        # Record rollback audit trail in target day_plans.summary_json if row exists
+        dp_row = conn.execute(
+            "SELECT summary_json FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, prev_dict["revision"]),
+        ).fetchone()
+        if dp_row:
+            sdoc = json.loads(dp_row["summary_json"] or "{}")
+            audits = list(sdoc.get("rollbackAudit") or [])
+            audits.append(
+                {
+                    "fromRevision": cur_rev,
+                    "toRevision": prev_dict["revision"],
+                    "historyId": prev_dict["id"],
+                    "at": now_iso,
+                }
+            )
+            sdoc["rollbackAudit"] = audits
+            conn.execute(
+                "UPDATE day_plans SET status = 'published', summary_json = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+                (json.dumps(sdoc, ensure_ascii=False), now_iso, service_date, prev_dict["revision"]),
+            )
+
+    return {
+        "serviceDate": service_date,
+        "fromRevision": cur_rev,
+        "rolledBackToRevision": prev_dict["revision"],
+        "alreadyAtTarget": False,
+        "rolledBackAt": now_iso,
+    }
 
 
 def build_and_publish_evergreen(

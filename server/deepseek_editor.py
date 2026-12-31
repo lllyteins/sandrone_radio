@@ -1003,8 +1003,19 @@ def generate_scripts_for_day_plan(
                 previous_summary = "；".join(memories[-4:])
 
         def _batch_cache_key(b_specs: list[dict[str, Any]]) -> str:
+            prov_name = (
+                getattr(provider_fn, "__qualname__", None)
+                or getattr(provider_fn, "__name__", None)
+                or cfg.provider
+            )
+            sys_prompt_sha = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:16]
             canon = {
                 "promptVersion": prompt_version,
+                "systemPromptSha": sys_prompt_sha,
+                "validatorVersion": "v4.1",
+                "provider": cfg.provider,
+                "providerFn": prov_name,
+                "model": cfg.model,
                 "planInputHash": plan["input_hash"],
                 "editorialSheetHash": editorial_sheet_hash,
                 "previousSummary": previous_summary,
@@ -1288,16 +1299,10 @@ def generate_scripts_for_day_plan(
                 total_lines += 1
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        readiness = assess_script_readiness(conn, service_date, revision)
         total_attempted = len(slot_specs)
-        degraded_ratio = (degraded / total_attempted) if total_attempted > 0 else 0.0
-        exceeded_failure_gate = (
-            total_attempted > 0
-            and degraded > 0
-            and (
-                (spoken_slots == 0 and voluntary_music_only == 0)
-                or degraded_ratio > cfg.max_degraded_ratio
-            )
-        )
+        # G2 Fail-closed production gate: ANY unresolved invalid/missing slot enters script_failed!
+        exceeded_failure_gate = (degraded > 0) or (not readiness["ok"])
         next_plan_status = "script_failed" if exceeded_failure_gate else "scripted"
         existing_summary = dict(plan_summary_doc)
         existing_summary["editorialReport"] = {
@@ -1315,6 +1320,7 @@ def generate_scripts_for_day_plan(
             "reusedCachedBatches": reused_cached_batches,
             "blockedByFailureGate": exceeded_failure_gate,
             "failureReasons": degraded_reasons,
+            "readiness": readiness,
             "updatedAt": now_iso,
         }
         conn.execute(
@@ -1340,6 +1346,229 @@ def generate_scripts_for_day_plan(
         reused_cached_batches=reused_cached_batches,
         failure_reasons=degraded_reasons,
     )
+
+
+def assess_script_readiness(conn: Any, service_date: str, revision: str) -> dict[str, Any]:
+    """
+    Single read-only source of truth shared by editor, TTS export/finalize, preflight, worker, and CLI.
+    Classifies EVERY L/P event strictly into one of:
+      speak | voluntary_music_only | hold | invalid | missing
+    Any invalid or missing slot causes ok=False (fail-closed).
+    """
+    lp_events = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT event_id, kind, budget_json, direction_json
+            FROM plan_events
+            WHERE service_date = ? AND revision = ? AND kind IN ('L', 'P')
+            ORDER BY seq ASC
+            """,
+            (service_date, revision),
+        ).fetchall()
+    ]
+    lines_by_ev: dict[str, list[dict[str, Any]]] = {}
+    for lr in conn.execute(
+        """
+        SELECT line_id, event_id, display_text, tts_text, status
+        FROM plan_lines
+        WHERE service_date = ? AND revision = ?
+        ORDER BY event_id ASC, seq ASC
+        """,
+        (service_date, revision),
+    ).fetchall():
+        lines_by_ev.setdefault(lr["event_id"], []).append(dict(lr))
+
+    counts = {
+        "speak": 0,
+        "voluntary_music_only": 0,
+        "hold": 0,
+        "invalid": 0,
+        "missing": 0,
+    }
+    invalid_slots: list[dict[str, Any]] = []
+    missing_slots: list[str] = []
+
+    for ev in lp_events:
+        eid = ev["event_id"]
+        ev_lines = lines_by_ev.get(eid, [])
+        try:
+            direction = json.loads(ev.get("direction_json") or "{}")
+        except Exception:
+            direction = {}
+        try:
+            budget = json.loads(ev.get("budget_json") or "{}")
+        except Exception:
+            budget = {}
+        brief = budget.get("editorialBrief") if isinstance(budget.get("editorialBrief"), dict) else {}
+
+        decision = direction.get("decision")
+        has_val_fail = bool(direction.get("validationFailed")) or bool(direction.get("degradedFallback"))
+        fail_reasons = list(direction.get("failureReasons") or [])
+
+        if has_val_fail:
+            counts["invalid"] += 1
+            invalid_slots.append(
+                {"slotId": eid, "reasons": fail_reasons or ["validation_failed"]}
+            )
+            continue
+
+        if decision == "music_only":
+            if ev_lines:
+                counts["invalid"] += 1
+                invalid_slots.append(
+                    {"slotId": eid, "reasons": ["music_only_has_residual_lines"]}
+                )
+            elif brief.get("purpose") == "hold":
+                counts["hold"] += 1
+            else:
+                counts["voluntary_music_only"] += 1
+            continue
+
+        if ev_lines:
+            bad_lines = [
+                ln["line_id"]
+                for ln in ev_lines
+                if not str(ln.get("display_text") or "").strip()
+                or not str(ln.get("tts_text") or "").strip()
+            ]
+            if bad_lines:
+                counts["invalid"] += 1
+                invalid_slots.append(
+                    {"slotId": eid, "reasons": [f"empty_line_text:{','.join(bad_lines)}"]}
+                )
+            else:
+                counts["speak"] += 1
+            continue
+
+        if decision == "speak":
+            counts["invalid"] += 1
+            invalid_slots.append({"slotId": eid, "reasons": ["speak_decision_missing_lines"]})
+        else:
+            counts["missing"] += 1
+            missing_slots.append(eid)
+
+    ok = len(invalid_slots) == 0 and len(missing_slots) == 0
+    if ok:
+        next_action = "ready_for_voice"
+    elif invalid_slots:
+        next_action = "retry_failed_slots"
+    else:
+        next_action = "run_script"
+
+    return {
+        "ok": ok,
+        "serviceDate": service_date,
+        "revision": revision,
+        "totalSlots": len(lp_events),
+        "counts": counts,
+        "invalidSlots": invalid_slots,
+        "missingSlots": missing_slots,
+        "nextAction": next_action,
+    }
+
+
+def retry_failed_slots(
+    db_path: Path,
+    service_date: str,
+    revision: str,
+    provider_fn: ProviderCallable | None = None,
+    max_requests: int | None = None,
+) -> dict[str, Any]:
+    """
+    Targeted repair entry for unresolved invalid/missing slots (G2):
+    - Preserves already-voiced takes and valid cached slots.
+    - Invalidates cache entries for failed slots AND any non-voiced downstream slots whose
+      editorialBrief.requires depends on them.
+    - Records structured attempt/remainingBudget/nextAction diagnostics.
+    """
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        before = assess_script_readiness(conn, service_date, revision)
+        if before["ok"]:
+            return {
+                "serviceDate": service_date,
+                "revision": revision,
+                "repaired": False,
+                "readiness": before,
+                "nextAction": "ready_for_voice",
+            }
+        plan = conn.execute(
+            "SELECT summary_json FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, revision),
+        ).fetchone()
+        if not plan:
+            raise ValueError(f"DayPlan {service_date}/{revision} not found")
+        summary_doc = json.loads(plan["summary_json"] or "{}")
+        failed_ids = {x["slotId"] for x in before["invalidSlots"]} | set(before["missingSlots"])
+
+        # Collect transitive downstream dependents whose editorialBrief.requires touches a failed slot
+        lp_rows = conn.execute(
+            "SELECT event_id, budget_json FROM plan_events WHERE service_date = ? AND revision = ? AND kind IN ('L', 'P') ORDER BY seq ASC",
+            (service_date, revision),
+        ).fetchall()
+        affected = set(failed_ids)
+        changed = True
+        while changed:
+            changed = False
+            for r in lp_rows:
+                eid = r["event_id"]
+                if eid in affected:
+                    continue
+                b = json.loads(r["budget_json"] or "{}")
+                reqs = set((b.get("editorialBrief") or {}).get("requires") or [])
+                if reqs & affected:
+                    affected.add(eid)
+                    changed = True
+
+        # Strip ONLY affected slots from editorialBatchCache so healthy slots stay cached
+        bcache = dict(summary_doc.get("editorialBatchCache") or {})
+        cleaned_cache: dict[str, dict[str, Any]] = {}
+        for bk, bmap in bcache.items():
+            if not isinstance(bmap, dict):
+                continue
+            rem = {sid: val for sid, val in bmap.items() if sid not in affected}
+            if rem:
+                cleaned_cache[bk] = rem
+        summary_doc["editorialBatchCache"] = cleaned_cache
+        repair_attempt = int(summary_doc.get("repairAttempts") or 0) + 1
+        summary_doc["repairAttempts"] = repair_attempt
+        conn.execute(
+            "UPDATE day_plans SET summary_json = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+            (json.dumps(summary_doc, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), service_date, revision),
+        )
+
+    rep = generate_scripts_for_day_plan(
+        db_path,
+        service_date,
+        revision,
+        provider_fn=provider_fn,
+        max_requests=max_requests,
+        only_failed_slots=True,
+    )
+    with db_session(db_path) as conn:
+        after = assess_script_readiness(conn, service_date, revision)
+        # If voice takes already exist for everything and scripts are now clean, recompute status via tts_exchange
+        if after["ok"]:
+            from .tts_exchange import _finalize_plan_voice_status
+            _, final_st = _finalize_plan_voice_status(
+                conn, service_date, revision, datetime.now(timezone.utc).isoformat()
+            )
+        else:
+            final_st = rep.plan_status
+
+    eff_budget = max_requests if max_requests is not None else load_deepseek_config().max_requests
+    return {
+        "serviceDate": service_date,
+        "revision": revision,
+        "attempt": repair_attempt,
+        "affectedSlots": sorted(affected),
+        "apiRequestsUsed": rep.api_requests_count,
+        "remainingBudget": max(0, eff_budget - rep.api_requests_count),
+        "planStatus": final_st,
+        "readiness": after,
+        "nextAction": after["nextAction"] if not after["ok"] else ("ready_to_render" if final_st == "validated" else "export_tts"),
+    }
 
 
 def rewrite_single_line(
