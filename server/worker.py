@@ -296,19 +296,39 @@ def worker_tick(
         )
         if not job.already_completed:
             try:
-                eff_voice = voice_version or os.environ.get("RADIO_VOICE_VERSION", "ch0713-production-v1")
-                exp = export_tts_packages(
-                    config.db_path,
-                    config.exchange_dir,
-                    tomorrow,
-                    target_rev,
-                    voice_version=eff_voice,
-                    reference_id=reference_id,
-                )
-                heartbeat_job(config.db_path, job)
-                _touch_heartbeat()
-                complete_job(config.db_path, job, {"exportedPacks": len(exp.packs)})
-                actions.append(f"exported_tts:{tomorrow}/{target_rev}:packs={len(exp.packs)}")
+                tts_provider = os.environ.get("RADIO_TTS_PROVIDER", "qwen-1.7b").strip().lower()
+                if tts_provider == "han960-w8":
+                    profile_path_str = os.environ.get("RADIO_TTS_PROFILE", "").strip()
+                    if not profile_path_str or not Path(profile_path_str).is_file():
+                        raise ValueError("RADIO_TTS_PROVIDER=han960-w8 requires existing RADIO_TTS_PROFILE path")
+                    import json as _json
+                    from tools.tts import han960_adapter
+                    profile_doc = _json.loads(Path(profile_path_str).read_text(encoding="utf-8"))
+                    run_root = han960_adapter.stage_han960_run(config, profile_doc, tomorrow, target_rev)
+                    heartbeat_job(config.db_path, job)
+                    _touch_heartbeat()
+                    if run_root is None:
+                        complete_job(config.db_path, job, {"provider": "han960-w8", "allCached": True})
+                        actions.append(f"voiced_from_cache_han960:{tomorrow}/{target_rev}")
+                    else:
+                        complete_job(config.db_path, job, {"provider": "han960-w8", "runId": run_root.name})
+                        actions.append(f"staged_han960:{tomorrow}/{target_rev}:run={run_root.name}")
+                elif tts_provider == "qwen-1.7b":
+                    eff_voice = voice_version or os.environ.get("RADIO_VOICE_VERSION", "ch0713-production-v1")
+                    exp = export_tts_packages(
+                        config.db_path,
+                        config.exchange_dir,
+                        tomorrow,
+                        target_rev,
+                        voice_version=eff_voice,
+                        reference_id=reference_id,
+                    )
+                    heartbeat_job(config.db_path, job)
+                    _touch_heartbeat()
+                    complete_job(config.db_path, job, {"provider": "qwen-1.7b", "exportedPacks": len(exp.packs)})
+                    actions.append(f"exported_tts:{tomorrow}/{target_rev}:packs={len(exp.packs)}")
+                else:
+                    raise ValueError(f"Unsupported RADIO_TTS_PROVIDER: {tts_provider!r}")
             except LeaseLostError as exc:
                 actions.append(f"export_lease_lost:{exc}")
             except Exception as exc:
