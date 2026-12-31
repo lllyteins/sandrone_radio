@@ -32,31 +32,18 @@ SETTINGS = dict(model=batch.CKPT["1.7B-Base"], language="Chinese", streaming=Fal
 def resolve_model_settings(profile):
     """
     Build deterministic model_settings for cache-key isolation.
-    - Legacy/default 1.7B profiles keep SETTINGS unchanged.
-    - Han960 W8 profiles (provider == 'han960-w8') bind distinct weightsSha256,
-      inferenceVersion, tokenizerMapVersion, and T4 sampling/schedule params
-      so Han960 takes NEVER collide with 1.7B cache keys.
+    - Legacy/default qwen-1.7b profiles keep SETTINGS unchanged.
+    - Han960 W8 profiles (provider == 'han960-w8') bind real tools/tts/han960/t4.json,
+      baseRevision, weightsSha256, tokenizerMapVersion, inferenceVersion, and splitVersion.
+    - Unknown providers raise ValueError immediately (NEVER silently fall back to 1.7B!).
     """
     prov = str(profile.get("provider") or "qwen-1.7b").strip().lower()
     if prov == "han960-w8":
-        weights_sha = str(profile.get("weightsSha256") or "").strip().lower()
-        require(bool(re.fullmatch(r"[0-9a-f]{64}", weights_sha)), "han960-w8 requires 64-hex weightsSha256")
-        return dict(
-            provider="han960-w8",
-            model=str(profile.get("model") or "Qwen3-TTS-12Hz-0.6B-Base-Han960-W8"),
-            weightsSha256=weights_sha,
-            inferenceVersion=str(profile.get("inferenceVersion") or "han960-t4-fp16-scaled-v1"),
-            tokenizerMapVersion=str(profile.get("tokenizerMapVersion") or "han960-vocab-16200-v1"),
-            language="Chinese",
-            streaming=False,
-            backboneSchedule=str(profile.get("backboneSchedule") or "64->16"),
-            vocoderBudget=str(profile.get("vocoderBudget") or "4/1000"),
-            temperature=float(profile.get("temperature", 0.8)),
-            topK=int(profile.get("topK", 50)),
-            topP=float(profile.get("topP", 0.95)),
-            repetitionPenalty=float(profile.get("repetitionPenalty", 1.05)),
-        )
-    return dict(SETTINGS)
+        import han960_adapter
+        return han960_adapter.build_han960_model_settings(profile)
+    if prov == "qwen-1.7b":
+        return dict(SETTINGS)
+    raise ValueError(f"unsupported TTS provider: {prov!r} (expected 'han960-w8' or 'qwen-1.7b')")
 
 
 def read(path):
@@ -104,7 +91,7 @@ def identity(profile, raw):
 
 
 def settings(profile):
-    return dict(SETTINGS, policy=sha(encode([profile["rightsId"], profile["referenceId"]])))
+    return dict(resolve_model_settings(profile), policy=sha(encode([profile["rightsId"], profile["referenceId"]])))
 
 
 def check_cache(cfg, db, key):
@@ -144,6 +131,11 @@ def build_task(cfg, dirs, profile, ident, size):
 
 
 def stage(cfg, profile, day, rev, size, replace=None):
+    prov = str(profile.get("provider") or "qwen-1.7b").strip().lower()
+    if prov == "han960-w8":
+        import han960_adapter
+        return han960_adapter.stage_han960_run(cfg, profile, day, rev, replace_run=replace)
+    require(prov == "qwen-1.7b", f"unsupported TTS provider: {prov!r}")
     pointer = active_path(cfg, day, rev)
     raw = reference(profile, day)
     ident = identity(profile, raw)
@@ -210,7 +202,12 @@ def current(cfg, root, profile, cloud=False):
     return task, raw
 
 
-def submit(cfg, root, profile):
+def submit(cfg, root, profile, allow_cloud=True, transport_fn=None):
+    prov = str(profile.get("provider") or "qwen-1.7b").strip().lower()
+    if prov == "han960-w8":
+        import han960_adapter
+        return han960_adapter.submit_han960_run(cfg, root, profile, allow_cloud=allow_cloud, transport_fn=transport_fn)
+    require(prov == "qwen-1.7b", f"unsupported TTS provider: {prov!r}")
     task, raw = current(cfg, root, profile, cloud=True)
     require(not (root/"expected.json").exists(), "already submitted: collect or reconcile")
     expected = nas.provision(task, nas.google())
@@ -222,6 +219,11 @@ def submit(cfg, root, profile):
 
 
 def collect(cfg, root, profile):
+    prov = str(profile.get("provider") or "qwen-1.7b").strip().lower()
+    if prov == "han960-w8":
+        import han960_adapter
+        return han960_adapter.collect_han960_run(cfg, root, profile)
+    require(prov == "qwen-1.7b", f"unsupported TTS provider: {prov!r}")
     task, _ = current(cfg, root, profile)
     spec = read(root/"expected.json")
     # The approved identity comes from the local pending manifest, not the remote ZIP.
@@ -251,7 +253,7 @@ def expire(root):
 def main():
     os.umask(0o077)
     cli = argparse.ArgumentParser()
-    cli.add_argument("action", choices=["stage","submit","collect","approve","expire"])
+    cli.add_argument("action", choices=["stage","submit","collect","approve","expire","reconcile"])
     cli.add_argument("--profile", type=Path)
     cli.add_argument("--date")
     cli.add_argument("--rev")
@@ -272,10 +274,14 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if a.action == "expire":
             return expire(root)
+        if a.action == "reconcile":
+            import han960_adapter
+            print(json.dumps(han960_adapter.reconcile_han960_run(cfg, root), ensure_ascii=False, indent=2))
+            return
         require(a.profile and a.profile.is_file(), "owner profile required")
         profile = read(a.profile)
         if a.action in ("stage","submit"):
-            require(not any(runs.glob("*/session")), "unresolved session; reconcile first")
+            require(not any(runs.glob("*/session")) and not any(runs.glob("*/chunk-*/session.txt")), "unresolved session; reconcile first")
         if a.action == "stage":
             folder = stage(cfg, profile, a.date, a.rev, a.batch, a.replace_run)
             print(folder.name if folder else "no pending lines; skip GPU")
@@ -290,6 +296,11 @@ def main():
 
 
 def approve(cfg, root, profile, reviewer, digest):
+    prov = str(profile.get("provider") or "qwen-1.7b").strip().lower()
+    if prov == "han960-w8":
+        import han960_adapter
+        return han960_adapter.approve_han960_run(cfg, root, profile, reviewer, digest)
+    require(prov == "qwen-1.7b", f"unsupported TTS provider: {prov!r}")
     require(reviewer and reviewer.strip() and digest, "owner review required")
     ticket = read(cfg.state_dir/f"review-{root.name}.json")
     require(ticket["run"] == root.name and sha(encode(ticket)) == digest, "wrong review digest")

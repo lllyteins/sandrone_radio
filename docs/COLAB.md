@@ -95,12 +95,78 @@ python tools/tts/nas_batch.py receive /exchange/runs/<RUN_ID>
 
 ---
 
-## 5. Han960 W8 单卡 T4 日批实测基线与无交互提交规划（2026-12-30）
+## 5. Han960 W8 单卡 T4 原生接入与完整日批运行手册（Issue #2 F）
 
-> **状态标注**：以下数据来自 2026-12-30 Colab T4 独立日批实测（见 Issue #1 Comment #6）；`render.py` 与私有权重包尚未合入主分支，当前仅在 `private_batch.py` 预留了 `resolve_model_settings()` 独立缓存键隔离（与旧 1.7B 严格隔离）。
+> **状态标注**：
+> - 【离线通过】[`tools/tts/han960_adapter.py`](../tools/tts/han960_adapter.py)、[`tools/tts/private_batch.py`](../tools/tts/private_batch.py)（`provider=han960-w8`）、[`server/worker.py`](../server/worker.py)（`RADIO_TTS_PROVIDER=han960-w8`）及 [`tests_py/test_issue2_f_han960_batch.py`](../tests_py/test_issue2_f_han960_batch.py) 已离线全通（101 行多语去重 → 100 唯一任务 → `job.verify` → 本地审批 → `preflight` + 全量负例）。
+> - 【私有环境待获准复验】单卡 T4 真实多语混合小批及完整日批需获主人明确批准后在 NAS `tts-runner` 中执行，本文档所有命令不自动消耗云端 GPU 配额。
 
-- **T4 日批实测（256 句独立合成稿）**：成音 `2,386.16 s`（39 分 46 秒），脚本全流程耗时 `78.85 s`（启动/校验/加载/捕图 `11.35 s` + 主干 `37.82 s` + 声码器 `27.72 s` + 写盘 `1.96 s`），热推 `35.35×`、含冷启 `30.26×`，显存峰值 `6.31 GiB`。推荐固定主干 `64 → 16`、声码器 `4 / 1000 帧`。
-- **必须保留的 T4 FP16 数值修正**：残差预测器第 3 层（索引 2）仅改运行时推理副本（`up_proj / 32`、残差流 `/ 8`、`RMSNorm eps / 64`，合并后 `down_proj × 4`），不裁剪激活、不改写 W8 归档文件；主干与残差须分别检查有限性与余弦阈值（`> 0.98`）。
-- **无交互提交架构红线**：Colab T4 上 `drive.mount()` 无法保证无人值守（新运行时会触发 `ValueError: mount failed`）。生产链路须由 NAS 侧 `tts-runner` 容器持有凭据与私有归档缓存，经单实例锁 → `colab` CLI 申请具名 T4 → 传输脚本/固定 SHA 归档/文稿 → 执行推理 → 取回校验 → `finally` 停止具名实例；所有回包维持 `publishable=false`，仍须本机人工听审与审批。
-- **独立工具容器验收**：通过 `docker compose --profile tts build tts-runner` 构建独立 `tts-runner` 目标（预装 `google-colab-cli==0.8.1`、`google-auth`、`numpy`/`scipy`/`soundfile`，移除 Web `:8713` 健康检查），先无登录验 `colab --help`、`python -c "import google.oauth2"` 与 `private_batch.py --help`，再单独完成 OAuth 授权。
+### 5.1 私有 Profile 模板（二选一互斥模式）
+
+存放于仓库外主人目录（目录 `0700`、文件 `0600`）。**必须二选一**：稳定日批使用 `archivePath + archiveSha256`（可选 `baseWeightsPath`），首次重建才使用 `wav`（`--ref`）；**禁止同时填写两者**。`weightsSha256` 是内部 `han.safetensors` 的 SHA-256（验模型身份），`archiveSha256` 是打包归档 ZIP 的 SHA-256（验传输完整性），两者严格区分。
+
+```json
+{
+  "provider": "han960-w8",
+  "voiceVersion": "private-han960-v1",
+  "referenceId": "REPLACE_WITH_64_HEX_REF_SHA256",
+  "weightsSha256": "REPLACE_WITH_64_HEX_HAN_SAFETENSORS_SHA256",
+  "archivePath": "/private/han960/Han960-pack.zip",
+  "archiveSha256": "REPLACE_WITH_64_HEX_ARCHIVE_SHA256",
+  "baseWeightsPath": "/private/han960/model.safetensors",
+  "tokenizerMapVersion": "han960-vocab-16200-v1",
+  "inferenceVersion": "han960-t4-fp16-scaled-v1",
+  "rightsId": "REPLACE_WITH_OWNER_RIGHTS_RECORD",
+  "validThrough": "2027-12-31",
+  "enabled": false,
+  "allowColab": false
+}
+```
+
+### 5.2 从真实 Worker 到预检的端到端运行命令（仓库根目录执行）
+
+```bash
+tts() { PYTHONPATH="$PWD" .venv/bin/python tools/tts/private_batch.py "$@"; }
+
+# 0. 可选：由 Worker 在排曲与编剧完成后直接按 Han960 路径 stage（不会先导旧 1.7B 包）
+RADIO_TTS_PROVIDER=han960-w8 RADIO_TTS_PROFILE="$PROFILE" \
+  .venv/bin/python -m server.cli worker-tick --date "$D" --rev "$R"
+
+# 1. Dry-run / Stage：合并当日缺失句、按 (scriptHash + 语种 + 分句 + 权重 + t4.json) 查本地已批缓存、
+#    同日去重并输出 UTF-8 无 BOM 的 {id,lang,text} JSONL（>1024 行自动切块）；100% 命中时返回零任务并跳过 GPU。
+RUN="$(tts stage --profile "$PROFILE" --date "$D" --rev "$R")"
+echo "staged run: $RUN"
+# 输出：exchange/runs/<RUN>/pending.json + chunk-001.jsonl（不含本地路径与 rightsId）
+# 重复调用：若已有活跃 run 会拒绝重开；如需放弃旧 run 须显式 --replace-run "$OLD_RUN"
+
+# 2. 受控提交（仅私有授权环境；需同时满足 profile.allowColab=true 且显式 --allow-cloud）：
+#    内部以互斥参数调用 tools/tts/han960/submit.py，单卡互斥锁保护，finally 释放具名 T4 会话。
+tts submit --profile "$PROFILE" --run "$RUN" --allow-cloud
+# 独立底层验证语法对照（不用于直接写库）：
+#   python tools/tts/han960/submit.py "$ROWS" "$DEST" --archive "$PACK" --sha256 "$PACK_SHA" --base "$PUBLIC_BASE"
+#   或 python tools/tts/han960/submit.py "$ROWS" "$DEST" --ref "$APPROVED_REFERENCE"
+#   python tools/tts/han960/job.py "$DEST/result.zip" "$ROWS"
+
+# 3. 异常重启对账（先对账再决定是否收件或清理会话，绝不因重试盲开第二张卡）
+tts reconcile --run "$RUN"
+
+# 4. 独立幂等收件：暂存 .part → 调用 tools/tts/han960/job.verify（独立校验 base REV、weightsSha256、
+#    publishable=false、24k 单声道 PCM16、1920 帧对齐）→ 重组子句 WAV → 输出 verified-candidate/ 与 REVIEW_SHA。
+#    此步不写 voice_takes、不改 publishable。
+tts collect --profile "$PROFILE" --run "$RUN"
+
+# 5. 人工试听 verified-candidate/assembled/*.wav 确认音色、外文原名与切句后，提交核对后的 REVIEW_SHA 本地批准：
+#    原子写入 production cache、voice_takes、tts_review_wavs、tts_reviews，回填全部 plan_lines 至 validated（不发布）。
+tts approve --profile "$PROFILE" --run "$RUN" --reviewer "$REVIEWER" --review-sha "$REVIEW_SHA"
+
+# 6. 正式混音预检（只读）：确认脚本、音频、本地审批全部通过后，再按需进入渲染与发布审批。
+.venv/bin/python -m server.cli preflight --date "$D" --rev "$R"
+```
+
+### 5.3 T4 实测基线与数值修正说明
+
+- **T4 日批实测（256 句独立合成稿）**：成音 `2,386.16 s`（39 分 46 秒），脚本全流程耗时 `78.85 s`（启动/校验/加载/捕图 `11.35 s` + 主干 `37.82 s` + 声码器 `27.72 s` + 写盘 `1.96 s`），显存峰值 `6.31 GiB`；默认配置读取自 [`tools/tts/han960/t4.json`](../tools/tts/han960/t4.json)（主干 `64 → 16`，声码器 `chosen_decode=[4, 1000]`）。注：`audio_s / total_s` 仅代表引擎吞吐，不等同含排卡/上传/下载/释放的端到端 Colab 配额耗时。
+- **T4 FP16 数值修正**：保留在 [`tools/tts/han960/render.py`](../tools/tts/han960/render.py) 运行时副本内（残差预测器索引 2 层缩放，不改写权重包）。
+- **无交互与会话释放红线**：`submit.py` 按 12 MiB 分块传输，绝不依赖无人值守 `drive.mount()`；若 `colab stop` 失败，保留 `session.txt` 并置 `state=cleanup_required`，`reconcile` 返回 `cleanup_session_first` 阻断后续收件与新卡申请，直至确认释放。
+- **独立工具容器验收**：通过 `docker compose --profile tts build tts-runner` 构建独立 `tts-runner` 目标（预装 `google-colab-cli==0.8.1`、`keyrings.alt`、`google-auth`、`numpy`/`scipy`/`soundfile`），先无登录验 `colab --help` 与 `private_batch.py --help`，再单独完成 OAuth 授权。
 
