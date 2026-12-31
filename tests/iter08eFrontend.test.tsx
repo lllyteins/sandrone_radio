@@ -216,8 +216,11 @@ describe('Iter 08E frontend operation-sequence regressions', () => {
     video.currentTime = 17.4;
 
     // Landscape -> Portrait -> Landscape rapidly
+    expect(container.querySelector('.stage-svg')).toBeNull();
     rerender(<Stage isPortrait={true} isPureView={false} onExitPureView={() => {}} />);
+    expect(container.querySelector('.stage-svg')).toBeNull();
     rerender(<Stage isPortrait={false} isPureView={false} onExitPureView={() => {}} />);
+    expect(container.querySelector('.stage-svg')).toBeNull();
 
     // Browser resets currentTime to 0 on source load, then fires loadedmetadata -> Stage restores ~17.4s!
     video.currentTime = 0;

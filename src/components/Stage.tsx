@@ -13,6 +13,23 @@ interface StageProps {
   allowMutedAudition?: boolean;
   /** Monotonic counter incremented by parent on user gestures to retry blocked video.play() */
   resumeTrigger?: number;
+  /** Explicit design-debug opt-in for legacy SVG diorama (ALWAYS false on production routes) */
+  allowLegacySvg?: boolean;
+}
+
+type VideoWithRVFC = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
+function isLegacySvgDebugEnabled(propFlag?: boolean): boolean {
+  if (propFlag === true) return true;
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('debugSvg') === '1';
+  } catch {
+    return false;
+  }
 }
 
 function computeAllowVideo(): boolean {
@@ -31,26 +48,75 @@ function StageInner({
   stageAudioVolume = 0,
   allowMutedAudition = false,
   resumeTrigger = 0,
+  allowLegacySvg = false,
 }: StageProps) {
   const variant = isPortrait ? STAGE_MEDIA_CONFIG.mobile : STAGE_MEDIA_CONFIG.desktop;
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const posterImgRef = useRef<HTMLImageElement | null>(null);
   const activePosterUrlRef = useRef(variant.posterUrl);
   const activeVideoUrlRef = useRef(variant.videoUrl);
-  const switchGenRef = useRef(0);
+  const switchGenRef = useRef(1);
+  const frameCancelRef = useRef<(() => void) | null>(null);
   const lastResumeTriggerRef = useRef(resumeTrigger);
   const pendingPhaseRef = useRef<{ phaseSec: number; capturedAtPerf: number; wasPlaying: boolean } | null>(null);
+  const lastValidPosterRef = useRef<{ url: string; objectPosition: string } | null>(null);
 
+  const [generation, setGeneration] = useState(1);
+  const [posterDecoded, setPosterDecoded] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   const [posterFailed, setPosterFailed] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
   const [videoResumeBlocked, setVideoResumeBlocked] = useState(false);
   const [allowVideo, setAllowVideo] = useState<boolean>(() => computeAllowVideo());
+  const [retainedPoster, setRetainedPoster] = useState<{ url: string; objectPosition: string } | null>(null);
 
-  // Capture video phase in layout effect cleanup BEFORE source switch (never mutate refs during render!)
+  const showLegacySvg = isLegacySvgDebugEnabled(allowLegacySvg);
+
+  const cancelPendingFrameCommit = () => {
+    if (frameCancelRef.current) {
+      frameCancelRef.current();
+      frameCancelRef.current = null;
+    }
+  };
+
+  const scheduleVideoFrameCommit = (vid: HTMLVideoElement, gen: number, expectedUrl: string | null) => {
+    cancelPendingFrameCommit();
+    if (!expectedUrl || gen !== switchGenRef.current || activeVideoUrlRef.current !== expectedUrl) return;
+    const commit = () => {
+      frameCancelRef.current = null;
+      if (gen !== switchGenRef.current || activeVideoUrlRef.current !== expectedUrl) return;
+      if (vid !== videoRef.current) return;
+      setVideoReady(true);
+      setRetainedPoster(null);
+    };
+    const v = vid as VideoWithRVFC;
+    if (typeof v.requestVideoFrameCallback === 'function') {
+      const handle = v.requestVideoFrameCallback(commit);
+      frameCancelRef.current = () => {
+        try {
+          v.cancelVideoFrameCallback?.(handle);
+        } catch {
+          // ignore
+        }
+      };
+      return;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      const rafId = requestAnimationFrame(commit);
+      frameCancelRef.current = () => cancelAnimationFrame(rafId);
+      return;
+    }
+    commit();
+  };
+
+  // Capture video phase & bump generation in layout effect cleanup BEFORE source switch
   useLayoutEffect(() => {
     activePosterUrlRef.current = variant.posterUrl;
     activeVideoUrlRef.current = variant.videoUrl;
+    const curGen = switchGenRef.current;
+    setGeneration(curGen);
     return () => {
+      cancelPendingFrameCommit();
       const vid = videoRef.current;
       if (vid && Number.isFinite(vid.currentTime) && vid.currentTime > 0) {
         pendingPhaseRef.current = {
@@ -59,16 +125,38 @@ function StageInner({
           wasPlaying: !vid.paused,
         };
       }
+      if (lastValidPosterRef.current) {
+        setRetainedPoster(lastValidPosterRef.current);
+      }
       switchGenRef.current += 1;
     };
   }, [variant.posterUrl, variant.videoUrl]);
 
   useEffect(() => {
+    setPosterDecoded(false);
     setVideoReady(false);
     setPosterFailed(false);
     setVideoFailed(false);
     setVideoResumeBlocked(false);
-  }, [variant.posterUrl, variant.videoUrl]);
+
+    // Handle already-cached poster immediately via decode() or naturalWidth
+    const img = posterImgRef.current;
+    const gen = switchGenRef.current;
+    const targetPoster = variant.posterUrl;
+    if (img && targetPoster && img.complete && img.naturalWidth > 0) {
+      const markDecoded = () => {
+        if (gen !== switchGenRef.current || activePosterUrlRef.current !== targetPoster) return;
+        lastValidPosterRef.current = { url: targetPoster, objectPosition: variant.objectPosition };
+        setPosterDecoded(true);
+        setRetainedPoster(null);
+      };
+      if (typeof img.decode === 'function') {
+        img.decode().then(markDecoded, markDecoded);
+      } else {
+        markDecoded();
+      }
+    }
+  }, [variant.posterUrl, variant.videoUrl, variant.objectPosition]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -133,10 +221,24 @@ function StageInner({
 
   const hasPoster = Boolean(variant.posterUrl) && !posterFailed;
   const hasVideo = Boolean(variant.videoUrl) && allowVideo && !videoFailed;
+  const visibleLayer =
+    hasVideo && videoReady
+      ? 'video'
+      : hasPoster && posterDecoded
+        ? 'poster'
+        : retainedPoster
+          ? 'retained'
+          : 'base';
 
   return (
     <div
       className={`stage-root ${isPureView ? 'stage-root--pure' : ''}`}
+      data-stage-orientation={isPortrait ? 'portrait' : 'landscape'}
+      data-stage-gen={generation}
+      data-stage-layer={visibleLayer}
+      data-stage-poster-decoded={posterDecoded ? 'true' : 'false'}
+      data-stage-video-ready={videoReady ? 'true' : 'false'}
+      data-stage-legacy-svg={showLegacySvg ? 'true' : 'false'}
       onClick={isPureView ? onExitPureView : undefined}
       role={isPureView ? 'button' : undefined}
       tabIndex={isPureView ? 0 : undefined}
@@ -153,7 +255,8 @@ function StageInner({
           : undefined
       }
     >
-      {/* Self-drawn static winter workshop diorama (always rendered as base & fallback) */}
+      {/* Legacy SVG diorama is NEVER mounted on production routes; opt-in via ?debugSvg=1 only */}
+      {showLegacySvg && (
       <svg
         className="stage-svg"
         viewBox={isPortrait ? '0 0 1080 1920' : '0 0 1920 1080'}
@@ -493,16 +596,53 @@ function StageInner({
           </g>
         )}
       </svg>
+      )}
 
-      {/* Optional Phase-2 Poster layer (only rendered when URL is configured) */}
+      {/* Retained previous-orientation static poster while new orientation decodes (zero double audio) */}
+      {retainedPoster && !posterDecoded && !videoReady && (
+        <img
+          className="stage-media stage-media--retained"
+          src={retainedPoster.url}
+          alt=""
+          aria-hidden="true"
+          style={{ objectPosition: retainedPoster.objectPosition }}
+        />
+      )}
+
+      {/* Official high-priority Poster layer (sits below video so late poster can never cover video) */}
       {hasPoster && variant.posterUrl && (
         <img
-          className="stage-media"
+          ref={posterImgRef}
+          className={`stage-media stage-media--poster ${posterDecoded ? 'is-ready' : ''}`}
           src={variant.posterUrl}
           alt="至冬·炉边工坊"
+          loading="eager"
+          decoding="async"
+          fetchPriority="high"
           style={{ objectPosition: variant.objectPosition }}
+          onLoad={(e) => {
+            const img = e.currentTarget;
+            const gen = switchGenRef.current;
+            const targetUrl = variant.posterUrl;
+            if (!targetUrl || activePosterUrlRef.current !== targetUrl) return;
+            if (img.naturalWidth <= 0) return;
+            const finish = () => {
+              if (gen !== switchGenRef.current || activePosterUrlRef.current !== targetUrl) return;
+              lastValidPosterRef.current = { url: targetUrl, objectPosition: variant.objectPosition };
+              setPosterDecoded(true);
+              setRetainedPoster(null);
+            };
+            if (typeof img.decode === 'function') {
+              img.decode().then(finish, finish);
+            } else {
+              finish();
+            }
+          }}
           onError={() => {
-            if (activePosterUrlRef.current === variant.posterUrl) setPosterFailed(true);
+            if (activePosterUrlRef.current === variant.posterUrl) {
+              setPosterFailed(true);
+              setPosterDecoded(false);
+            }
           }}
         />
       )}
@@ -512,15 +652,15 @@ function StageInner({
           ref={videoRef}
           className={`stage-media stage-media--video ${videoReady ? 'is-ready' : ''}`}
           src={variant.videoUrl}
-          poster={variant.posterUrl ?? undefined}
           style={{ objectPosition: variant.objectPosition }}
           muted={!canUnmuteVideo}
           loop
           playsInline
           autoPlay
-          preload="metadata"
+          preload="auto"
           onLoadedMetadata={(e) => {
             const vid = e.currentTarget;
+            const gen = switchGenRef.current;
             if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
             applyVideoAudioState(vid);
             const pending = pendingPhaseRef.current;
@@ -537,30 +677,38 @@ function StageInner({
                 vid.currentTime = targetPhase;
               } catch {
                 pendingPhaseRef.current = null;
-                setVideoReady(true);
+                if (vid.readyState >= 2) {
+                  scheduleVideoFrameCommit(vid, gen, variant.videoUrl);
+                }
               }
             }
           }}
           onSeeked={(e) => {
             const vid = e.currentTarget;
+            const gen = switchGenRef.current;
             if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
             pendingPhaseRef.current = null;
             applyVideoAudioState(vid);
-            setVideoReady(true);
+            if (vid.readyState >= 2) {
+              scheduleVideoFrameCommit(vid, gen, variant.videoUrl);
+            }
           }}
-          onCanPlay={(e) => {
+          onLoadedData={(e) => {
             const vid = e.currentTarget;
+            const gen = switchGenRef.current;
             if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
-            if (!pendingPhaseRef.current) {
-              applyVideoAudioState(vid);
-              setVideoReady(true);
+            applyVideoAudioState(vid);
+            if (!pendingPhaseRef.current && vid.readyState >= 2) {
+              scheduleVideoFrameCommit(vid, gen, variant.videoUrl);
             }
           }}
           onError={(e) => {
             const vid = e.currentTarget;
             if (vid !== videoRef.current || activeVideoUrlRef.current !== variant.videoUrl) return;
+            cancelPendingFrameCommit();
             pendingPhaseRef.current = null;
             setVideoFailed(true);
+            setVideoReady(false);
           }}
         />
       )}

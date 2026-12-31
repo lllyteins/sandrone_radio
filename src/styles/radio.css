@@ -95,9 +95,29 @@ input:focus-visible,
   pointer-events: none;
 }
 
-.stage-media--video {
+.stage-svg {
+  z-index: 0;
+}
+
+.stage-media--retained {
+  z-index: 1;
+  opacity: 1;
+}
+
+.stage-media--poster {
+  z-index: 2;
   opacity: 0;
-  transition: opacity 420ms ease;
+  transition: opacity 180ms ease;
+}
+
+.stage-media--poster.is-ready {
+  opacity: 1;
+}
+
+.stage-media--video {
+  z-index: 3;
+  opacity: 0;
+  transition: opacity 280ms ease;
 }
 
 .stage-media--video.is-ready {
@@ -107,6 +127,7 @@ input:focus-visible,
 .stage-diorama-frame {
   position: absolute;
   inset: 0;
+  z-index: 4;
   pointer-events: none;
   box-shadow: inset 0 0 88px rgba(6, 8, 12, 0.72);
 }
