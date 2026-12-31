@@ -1985,7 +1985,8 @@ def render_plan_streaming_m4a(
         compiled_clips = compiled["clips"]
         total_compiled_samples = int(compiled["totalSamples"])
 
-        # Explicit aresample=48000 AFTER loudnorm prevents loudnorm's 96kHz/192kHz upsampling!
+        # Explicit alimiter (-1.8 dB) + aresample=48000 AFTER loudnorm prevents both
+        # single-pass dynamic true-peak overshoot (> -1.0 dBTP) and loudnorm's 96/192kHz upsampling!
         encode_cmd = [
             "ffmpeg",
             "-y",
@@ -2001,7 +2002,7 @@ def render_plan_streaming_m4a(
             "-i",
             "pipe:0",
             "-af",
-            "loudnorm=I=-16:TP=-1.2:LRA=11,aresample=48000",
+            "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=-1.8dB:attack=5:release=50:level=disabled,aresample=48000",
             "-ar",
             str(SAMPLE_RATE_48K),
             "-ac",

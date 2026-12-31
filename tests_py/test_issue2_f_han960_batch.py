@@ -397,3 +397,105 @@ def test_f4_all_negative_cases_verification_auth_revocation_and_stop_failure(tmp
         assert conn.execute("SELECT status FROM day_plans WHERE service_date = ? AND revision = 'r001'", (DAY,)).fetchone()["status"] == "awaiting_voice"
     finally:
         conn.close()
+
+
+def test_f_cloud_drive_pull_mode_and_token_minter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Verify Option 1 (cloud-only Drive pull) contract:
+    - validate_han960_profile accepts drivePath/driveFileId + archiveSha256 without local archivePath
+      and rejects mixing drive mode with archivePath, wav, or baseWeightsPath.
+    - stage_han960_run works in mode='drive' and writes zero credentials/tokens to pending.json.
+    - drive_token.mint_from_rclone refreshes into a 0700 temp copy without mutating a read-only config
+      and returns ONLY access_token (never refresh_token).
+    - submit.py REMOTE script compiles cleanly and deletes .drive_pull.json in finally.
+    """
+    from tools.tts.han960 import drive_token as dt
+    from tools.tts.han960 import submit as han_submit
+
+    cfg, base_prof = _make_cfg_and_profile(tmp_path / "drive_mode")
+    arch_sha = hashlib.sha256(b"han960-cloud-archive").hexdigest()
+    drive_prof = {k: v for k, v in base_prof.items() if k not in ("archivePath", "wav")}
+    drive_prof["drivePath"] = "CH0713/Han960-W8/Han960-demo.zip"
+    drive_prof["archiveSha256"] = arch_sha
+
+    # Valid cloud drive profile (no local archive file on NAS!)
+    validated = h960.validate_han960_profile(drive_prof, DAY, cloud=True)
+    assert validated["mode"] == "drive"
+    assert validated["drivePath"] == "CH0713/Han960-W8/Han960-demo.zip"
+    assert validated["driveFileId"] is None
+    assert validated["archiveSha256"] == arch_sha
+
+    # Mutual exclusivity guards
+    dummy_arch = tmp_path / "dummy.zip"
+    dummy_arch.write_bytes(b"han960-cloud-archive")
+    with pytest.raises(ValueError, match="EXACTLY ONE"):
+        h960.validate_han960_profile({**drive_prof, "archivePath": str(dummy_arch)}, DAY)
+    with pytest.raises(ValueError, match="EXACTLY ONE"):
+        h960.validate_han960_profile({**drive_prof, "wav": str(tmp_path / "ref.wav")}, DAY)
+    with pytest.raises(ValueError, match="exactly one of driveFileId or drivePath"):
+        h960.validate_han960_profile({**drive_prof, "driveFileId": "1AbCdEfGhIjKlMnOpQrStUvWxYz"}, DAY)
+    with pytest.raises(ValueError, match="baseWeightsPath is not used"):
+        h960.validate_han960_profile({**drive_prof, "baseWeightsPath": str(tmp_path / "base.safetensors")}, DAY)
+
+    # Stage + mocked submit in drive mode
+    _seed_plan_lines(cfg, "r001", [("L1", "今晚的磁带转得很稳。")])
+    root = h960.stage_han960_run(cfg, drive_prof, DAY, "r001")
+    assert root is not None
+    pending_text = (root / "pending.json").read_text(encoding="utf-8")
+    pending = json.loads(pending_text)
+    assert pending["mode"] == "drive"
+    assert "refresh_token" not in pending_text and "access_token" not in pending_text
+
+    seen_specs: list[dict[str, Any]] = []
+
+    def _fake_drive_transport(jsonl_path: Path, dest_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
+        seen_specs.append(spec)
+        _build_han960_result_zip(jsonl_path, dest_dir / "result.zip", weights_sha=spec["weightsSha256"])
+        return {"stopFailed": False, "sessionId": "han-drive-mock"}
+
+    h960.submit_han960_run(cfg, root, drive_prof, allow_cloud=True, transport_fn=_fake_drive_transport)
+    assert len(seen_specs) == 1
+    assert seen_specs[0]["mode"] == "drive"
+    assert seen_specs[0]["drivePath"] == "CH0713/Han960-W8/Han960-demo.zip"
+    assert seen_specs[0]["archivePath"] is None
+
+    # Test drive_token.mint_from_rclone against a read-only config copy
+    rc_conf = tmp_path / "rclone_drive_ro.conf"
+    orig_body = (
+        "[gdrive-ro]\n"
+        "type = drive\n"
+        "scope = drive.readonly\n"
+        'token = {"access_token":"old-token-value-0000000000","token_type":"Bearer","refresh_token":"SECRET_REFRESH_NEVER_RETURNED"}\n'
+    )
+    rc_conf.write_text(orig_body, encoding="utf-8")
+    rc_conf.chmod(0o400)
+
+    def _fake_rclone_run(cmd: list[str], **kwargs: Any) -> Any:
+        # Simulate rclone refreshing access_token inside the temp copy only
+        cfg_idx = cmd.index("--config") + 1
+        tmp_cfg = Path(cmd[cfg_idx])
+        assert tmp_cfg != rc_conf
+        tmp_cfg.write_text(
+            orig_body.replace("old-token-value-0000000000", "fresh-short-lived-bearer-token-1234567890"),
+            encoding="utf-8",
+        )
+
+        class _R:
+            returncode = 0
+            stdout = '{"total": 100}'
+            stderr = ""
+
+        return _R()
+
+    monkeypatch.setattr(dt.shutil, "which", lambda name: "/usr/bin/rclone" if name == "rclone" else None)
+    monkeypatch.setattr(dt.subprocess, "run", _fake_rclone_run)
+    tok = dt.mint_from_rclone(rc_conf, remote="gdrive-ro")
+    assert tok == "fresh-short-lived-bearer-token-1234567890"
+    assert "SECRET_REFRESH" not in tok
+    # Original :ro secret file must remain untouched
+    assert rc_conf.read_text(encoding="utf-8") == orig_body
+
+    # Verify submit.py REMOTE script compiles and always removes .drive_pull.json in finally
+    compile("count=1\ndigest='0'\nchunk=1024\n" + han_submit.REMOTE, "remote.py", "exec")
+    assert 'pull_cfg.unlink(missing_ok=True)' in han_submit.REMOTE
+    assert "finally:" in han_submit.REMOTE

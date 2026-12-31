@@ -293,12 +293,26 @@ def validate_han960_profile(profile: dict[str, Any], service_date: str, *, cloud
     ref_id = str(profile.get("referenceId") or "").strip().lower()
     _require(bool(re.fullmatch(r"[0-9a-f]{64}", ref_id)) and ref_id != LAB_REF, "invalid or lab referenceId")
 
-    has_archive = bool(profile.get("archivePath") or profile.get("archiveSha256"))
+    has_local_archive = bool(profile.get("archivePath"))
+    has_drive = bool(profile.get("driveFileId") or profile.get("drivePath"))
     has_ref_wav = bool(profile.get("wav"))
-    _require(has_archive != has_ref_wav, "han960-w8 requires EITHER archivePath+archiveSha256 OR wav (--ref), never both")
+    if not has_local_archive and not has_drive and bool(profile.get("archiveSha256")):
+        has_local_archive = True
+    _require(
+        sum(1 for flag in (has_local_archive, has_drive, has_ref_wav) if flag) == 1,
+        "han960-w8 requires EXACTLY ONE of archivePath+archiveSha256, driveFileId/drivePath+archiveSha256, or wav (--ref), never both",
+    )
 
-    mode = "archive" if has_archive else "ref"
+    if has_local_archive:
+        mode = "archive"
+    elif has_drive:
+        mode = "drive"
+    else:
+        mode = "ref"
+
     archive_sha = None
+    drive_file_id = None
+    drive_path = None
     if mode == "archive":
         archive_sha = str(profile.get("archiveSha256") or "").strip().lower()
         _require(bool(re.fullmatch(r"[0-9a-f]{64}", archive_sha)), "archive mode requires 64-hex archiveSha256")
@@ -308,6 +322,15 @@ def validate_han960_profile(profile: dict[str, Any], service_date: str, *, cloud
         if profile.get("baseWeightsPath"):
             bp = Path(str(profile["baseWeightsPath"]))
             _require(bp.is_absolute() and bp.is_file(), "baseWeightsPath must exist")
+    elif mode == "drive":
+        archive_sha = str(profile.get("archiveSha256") or "").strip().lower()
+        _require(bool(re.fullmatch(r"[0-9a-f]{64}", archive_sha)), "drive mode requires 64-hex archiveSha256")
+        drive_file_id = str(profile.get("driveFileId") or "").strip() or None
+        drive_path = str(profile.get("drivePath") or "").strip() or None
+        _require(bool(drive_file_id) != bool(drive_path), "drive mode requires exactly one of driveFileId or drivePath")
+        if drive_file_id:
+            _require(bool(re.fullmatch(r"[A-Za-z0-9_-]{10,128}", drive_file_id)), "invalid driveFileId")
+        _require(not profile.get("baseWeightsPath"), "baseWeightsPath is not used in cloud drive mode")
     else:
         wav_path = Path(str(profile["wav"]))
         _require(wav_path.is_absolute() and wav_path.is_file(), "ref wav path must exist")
@@ -323,6 +346,8 @@ def validate_han960_profile(profile: dict[str, Any], service_date: str, *, cloud
         "referenceId": ref_id,
         "weightsSha256": base_settings["weightsSha256"],
         "archiveSha256": archive_sha,
+        "driveFileId": drive_file_id,
+        "drivePath": drive_path,
         "modelSettings": full_settings,
         "modelSettingsHash": tx._hash_model_settings(full_settings),
     }
@@ -632,6 +657,8 @@ def submit_han960_run(
             "mode": pending["mode"],
             "archivePath": profile.get("archivePath"),
             "archiveSha256": pending.get("archiveSha256"),
+            "driveFileId": profile.get("driveFileId"),
+            "drivePath": profile.get("drivePath"),
             "baseWeightsPath": profile.get("baseWeightsPath"),
             "refPath": profile.get("wav"),
             "weightsSha256": pending["weightsSha256"],
@@ -658,12 +685,18 @@ def submit_han960_run(
                 }
             )
         else:
-            # Real controlled invocation of tools/tts/han960/submit.py (mutually exclusive --archive vs --ref)
+            # Real controlled invocation of tools/tts/han960/submit.py (mutually exclusive --archive vs --drive-* vs --ref)
             cmd = [sys.executable, str(HAN960_DIR / "submit.py"), str(jsonl_path), str(dest_dir)]
             if pending["mode"] == "archive":
                 cmd.extend(["--archive", str(profile["archivePath"]), "--sha256", str(pending["archiveSha256"])])
                 if profile.get("baseWeightsPath"):
                     cmd.extend(["--base", str(profile["baseWeightsPath"])])
+            elif pending["mode"] == "drive":
+                if profile.get("driveFileId"):
+                    cmd.extend(["--drive-file-id", str(profile["driveFileId"])])
+                else:
+                    cmd.extend(["--drive-path", str(profile["drivePath"])])
+                cmd.extend(["--sha256", str(pending["archiveSha256"]), "--weights-sha256", str(pending["weightsSha256"])])
             else:
                 cmd.extend(["--ref", str(profile["wav"])])
             cmd.extend(["--timeout", str(timeout_sec)])

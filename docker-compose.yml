@@ -116,11 +116,15 @@ services:
       RADIO_STATE_DIR: "/state"
       RADIO_EXCHANGE_DIR: "/exchange"
       RADIO_DRIVE_CREDENTIALS: "/tts-home/drive_credentials.json"
+      RADIO_DRIVE_RCLONE_CONF: "/run/secrets/rclone_drive_ro.conf"
+      RADIO_DRIVE_RCLONE_REMOTE: "gdrive-ro"
     volumes:
       - ${RADIO_HOST_STATE:-./runtime/state}:/state
       - ${RADIO_HOST_EXCHANGE:-./runtime/exchange}:/exchange
       - ${RADIO_HOST_TTS_HOME:-./runtime/tts-home}:/tts-home
       - ${RADIO_HOST_PRIVATE_TTS:-./runtime/private-tts}:/private-tts:ro
+      # Opt-in read-only Drive token for zero-click cloud-only Han960 pulls (NEVER uploaded to Colab):
+      # - ./secrets/rclone_drive_ro.conf:/run/secrets/rclone_drive_ro.conf:ro
     healthcheck:
       disable: true
     command: ["sleep", "infinity"]

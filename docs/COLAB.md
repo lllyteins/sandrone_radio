@@ -168,5 +168,37 @@ tts approve --profile "$PROFILE" --run "$RUN" --reviewer "$REVIEWER" --review-sh
 - **T4 日批实测（256 句独立合成稿）**：成音 `2,386.16 s`（39 分 46 秒），脚本全流程耗时 `78.85 s`（启动/校验/加载/捕图 `11.35 s` + 主干 `37.82 s` + 声码器 `27.72 s` + 写盘 `1.96 s`），显存峰值 `6.31 GiB`；默认配置读取自 [`tools/tts/han960/t4.json`](../tools/tts/han960/t4.json)（主干 `64 → 16`，声码器 `chosen_decode=[4, 1000]`）。注：`audio_s / total_s` 仅代表引擎吞吐，不等同含排卡/上传/下载/释放的端到端 Colab 配额耗时。
 - **T4 FP16 数值修正**：保留在 [`tools/tts/han960/render.py`](../tools/tts/han960/render.py) 运行时副本内（残差预测器索引 2 层缩放，不改写权重包）。
 - **无交互与会话释放红线**：`submit.py` 按 12 MiB 分块传输，绝不依赖无人值守 `drive.mount()`；若 `colab stop` 失败，保留 `session.txt` 并置 `state=cleanup_required`，`reconcile` 返回 `cleanup_session_first` 阻断后续收件与新卡申请，直至确认释放。
-- **独立工具容器验收**：通过 `docker compose --profile tts build tts-runner` 构建独立 `tts-runner` 目标（预装 `google-colab-cli==0.8.1`、`keyrings.alt`、`google-auth`、`numpy`/`scipy`/`soundfile`），先无登录验 `colab --help` 与 `private_batch.py --help`，再单独完成 OAuth 授权。
+- **独立工具容器验收**：通过 `docker compose --profile tts build tts-runner` 构建独立 `tts-runner` 目标（预装 `google-colab-cli==0.8.1`、`rclone`、`keyrings.alt`、`google-auth`、`numpy`/`scipy`/`soundfile`），先无登录验 `colab --help` 与 `private_batch.py --help`，再单独完成 OAuth 授权。
+
+### 5.4 方案一：权重纯留云端 + NAS 只读令牌无人值守拉取（`mode = "drive"`）
+
+当主人希望 **NAS 本地完全不存放 975 MB 模型归档、且每日定时批处理无需人工点击 `colab drivemount` 弹窗** 时，可使用 `tools/tts/han960/drive_token.py` 与 `submit.py --drive-path` / `--drive-file-id`（`han960_adapter.py` 中对应 `mode="drive"`）：
+
+1. **最小权限与零长期令牌上云**：
+   - NAS 侧仅存放一条 `scope = drive.readonly` 的只读 OAuth 刷新配置（`secrets/rclone_drive_ro.conf`，权限 `0600`，以 `:ro` 只读挂载进 `tts-runner` 的 `/run/secrets/rclone_drive_ro.conf`，绝不入库）。
+   - 每次提交前，NAS 侧将只读配置复制到 `0700` 临时目录刷新并仅提取**短期（约 60 分钟）`access_token`**，通过 Drive API v3 解析目标 `file_id`（0 MB 载荷下载），**长效 `refresh_token` 永不离开 NAS**。
+   - 仅将短期 Bearer token 写入临时 `/content/.drive_pull.json`（`0600`），Colab T4 经 Google 云端内网流式拉取 `voice.zip` 并实时核验 `SHA-256 == archiveSha256`，随后在 `finally` 中**立即删除 `.drive_pull.json`**，再启动 `worker.py`。
+2. **私有 Profile 模板（与 `archivePath` / `wav` 三选一互斥）**：
+   ```json
+   {
+     "provider": "han960-w8",
+     "voiceVersion": "private-han960-v1",
+     "referenceId": "REPLACE_WITH_64_HEX_REF_SHA256",
+     "weightsSha256": "REPLACE_WITH_64_HEX_HAN_SAFETENSORS_SHA256",
+     "drivePath": "CH0713/Han960-W8/Han960-<short_sha>.zip",
+     "archiveSha256": "REPLACE_WITH_64_HEX_ARCHIVE_SHA256",
+     "rightsId": "REPLACE_WITH_OWNER_RIGHTS_RECORD",
+     "validThrough": "2027-12-31",
+     "enabled": true,
+     "allowColab": true
+   }
+   ```
+3. **底层验证命令**：
+   ```bash
+   python tools/tts/han960/submit.py "$ROWS" "$DEST" \
+     --drive-path "CH0713/Han960-W8/Han960-<short_sha>.zip" \
+     --sha256 "$ARCHIVE_SHA256" \
+     --weights-sha256 "$WEIGHTS_SHA256"
+   ```
+   完整 NAS 实机部署、代理配置与避坑记录见 [`docs/NAS_DEPLOYMENT_AND_PITFALLS.md`](NAS_DEPLOYMENT_AND_PITFALLS.md)。
 
