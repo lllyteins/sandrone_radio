@@ -2,38 +2,28 @@
 
 [设计入口](design/README.md) · [NAS 开工单](design/NAS-START.md) · [里程碑路线图](ROADMAP.md)
 
-## 当前离线验证矩阵（对照基线 `b3c1bb1`）
+## 当前离线验证矩阵（Issue #2 A–H 完整离线回归）
 
 | 模块 | 覆盖内容 | 执行命令 | 环境状态 |
 | --- | --- | --- | --- |
-| N-01 快速复核子集 | M1 纵向闭环（5 项）+ M2 容量与两日 24h 合成 dry-run（2 项）+ `m1-demo`（3 录音 / 2 自动匹配 / 1 在线孤项 / 2 发言槽 4 句） | `.venv/bin/python -m pytest -q tests_py/test_m1_library_vertical.py tests_py/test_m2_capacity_and_24h.py && .venv/bin/python -m server.cli m1-demo --work-dir "$LAB/demo"` | 【已通过 · 离线合成 + 外部复核确认】 |
-| 前端单测与回归 | 时间轴、Web Speech、面板状态保留、被动缩屏 `inert`、刷新静音门禁、绝对截止睡眠定时、转屏相位与唤醒重试（7 文件 37 项） | `npm test` | 【已通过 · 离线 jsdom】 |
-| 前端类型与生产构建 | TypeScript 严格检查 + Vite 打包 | `npm run typecheck && npm run build` | 【已通过 · 离线】 |
-| 后端全套回归 | M0/M1/M2 全套（含只读曲库、四层快照、LRC 冲突、严格事实绑定、容量预检、租约 epoch、20:00→22:00 跨 tick 发布、3 秒短片拦截、TTS 隔离、48k 交叠试听） | `.venv/bin/python -m pytest -v tests_py/` | 【已通过 · 离线（局部单测不等同生产闭环，缺口见 `ROADMAP.md`）】 |
-| TTS 批量管道契约（预览） | 双包幂等、缺收据、损坏包、错日、308 续传、上传失败不发收据、会话释放、真实服务端 importer（8 项） | `PYTHONPATH="$PWD" RADIO_SERVER_ROOT="$PWD" .venv/bin/python tools/tts/test_pipeline.py` | 【已通过 · 离线替身 + 真实 importer】 |
-| 私有语音批处理与本机审批 | 101 行双包去重（100 take）、32k→24k 参考重采样、本地 review SHA 审批、缓存篡改/旧稿/过期会话清理（9 项） | `PYTHONPATH="$PWD" .venv/bin/python tools/tts/test_private_batch.py` | 【已通过 · 合成 PCM + 真实 SQLite/ZIP】 |
-| Delivery 11 审批/Worker/E-05 回归 | 拒绝外来 preview ZIP 自授 `publishable=true`、`revoke_tts_review` 撤销、`worker` 断点续导与 `E-05` 双行逐句事实归属（3 项） | `.venv/bin/python -m pytest -v tests_py/test_iter11_approval_worker_e05.py` | 【已通过 · 离线】 |
-| 舞台媒体完整性 | `public/radio/` 与 `dist/radio/` 尺寸、24fps、720 帧、30.000s、48k AAC 及全解码校验 | `.venv/bin/python scripts/verify_stage_media.py` | 【已通过 · FFmpeg 实测】 |
-| 10 分钟 48k 交叠样带 | 600s 48kHz 双声道、响度/真峰、最终解码 AAC 双频检出 | `.venv/bin/python -m server.cli build-audition-10m` | 【已通过 · 合成信号】 |
-| Docker Compose 配置 | 零密钥冷启配置语法校验 | `docker compose --env-file .env.example config --quiet` | 【已通过 · 配置校验】 |
+| Issue #2 A 首屏零闪屏 | 冷启 10 次（竖/横屏 + 延迟）、404/503 降级、`prefers-reduced-motion`、快速旋屏，0 帧旧草稿 SVG | `.venv/bin/python scripts/test_stage_first_paint.py` | 【离线通过 · 真实 Chromium】 |
+| Issue #2 B 节奏调度 21 日矩阵 | 8 连续区间、机会与事件分离、未来区间保底、123s/180s/240s×7 天跨日验证、20% 闭麦有界补位、3 连拒稿、长曲/0预算/1曲/空池 | `DEEPSEEK_PROVIDER=fixture .venv/bin/python -m pytest -q tests_py/test_issue2_b_rhythm_scheduler.py` | 【离线通过】 |
+| Issue #2 C 日策划与顺序缓存 | 真实 Worker 走 `ensure_editorial_sheet`、同批依赖拆批（`batch_size=1/2/6`）、消除未来记忆倒灌、完整缓存键与冻结换模型保护 | `DEEPSEEK_PROVIDER=fixture .venv/bin/python -m pytest -q tests_py/test_issue2_c_editorial_sheet_and_order.py` | 【离线通过】 |
+| Issue #2 D 48 kHz 铺底/前后奏混音 | D2 四例 + 压尾 + 16s 持续底乐零抽动 + 稳态压低误差 ≤2 dB + 干声隔离 ≥35 dB + 安全窗/底乐负例 | `DEEPSEEK_PROVIDER=fixture .venv/bin/python -m pytest -q tests_py/test_issue2_d_mixer_clips.py` | 【离线通过 · 解码 48k PCM 频谱实测】 |
+| Issue #2 E 合规配平与双轨 UI | 36s 不合规拒播 vs 合规配平、`room_tone` ≤2s 上限、`/now` 与 `/schedule` 统一白名单、短环防空轮询、`3999/4000/5999/6000/11999 ms` 组件断言 | `npm test && DEEPSEEK_PROVIDER=fixture .venv/bin/python -m pytest -q tests_py/test_issue2_e_timeline_and_api.py` | 【离线通过】 |
+| Issue #2 F Han960 日批原生接入 | `provider=han960-w8`、101 行多语去重 → 100 唯一任务、真 `job.verify`、本地审批、缓存命中 0 提交 + 全量负例与停卡失败处理 | `PYTHONPATH="$PWD" RADIO_SERVER_ROOT="$PWD" .venv/bin/python -m pytest -q tests_py/test_issue2_f_han960_batch.py` | 【离线通过 · 合成 WAV + mock transport】 |
+| Issue #2 G 生产可靠性与回滚 | 原子回滚（CAS + 撤销声线阻断）、`assess_script_readiness` 统一 fail-closed、`retry_failed_slots`、3 项遗留失败回归修复 | `DEEPSEEK_PROVIDER=fixture .venv/bin/python -m pytest -q tests_py/test_issue2_g_reliability.py` | 【离线通过】 |
+| Issue #2 H 一键离线端到端联测 | 合成池 → 日策划/编剧 → Han960 批处理与本地审批 → 48k 剪辑混音 → 严格 QC 发布 → HTTP Range 206 → 原子回滚 | `DEEPSEEK_PROVIDER=fixture PYTHONPATH="$PWD" .venv/bin/python -m pytest -q tests_py/test_issue2_h_e2e_chain.py` | 【离线通过】 |
+| 前端类型检查、全套单测与构建 | TypeScript 严格检查、8 文件 41 项 Vitest 单测、Vite 生产构建（含方向 `<link rel="preload">` 注入） | `npm run typecheck && npm test && npm run build` | 【离线通过】 |
+| 后端全套回归 | 全量 `tests_py/` 回归 | `DEEPSEEK_PROVIDER=fixture PYTHONPATH="$PWD" .venv/bin/python -m pytest -q tests_py/` | 【离线通过】 |
+| 旧 TTS 契约与私有批处理兼容 | `test_pipeline.py` (8 项) + `test_private_batch.py` (9 项) | `PYTHONPATH="$PWD" RADIO_SERVER_ROOT="$PWD" .venv/bin/python tools/tts/test_pipeline.py && PYTHONPATH="$PWD" RADIO_SERVER_ROOT="$PWD" .venv/bin/python tools/tts/test_private_batch.py` | 【离线通过】 |
+| 舞台媒体完整性 | `public/radio/` 与 `dist/radio/` 尺寸、24fps、720 帧、30.000s、48k AAC 及全解码校验 | `.venv/bin/python scripts/verify_stage_media.py` | 【离线通过 · FFmpeg 实测】 |
+| Docker Compose 配置 | 零密钥冷启配置语法校验 | `docker compose --env-file .env.example config --quiet` | 【离线通过 · 配置校验】 |
 
 ---
 
-## 实机验收与外部复核记录（按 `N-08` 脱敏模板追加）
+## 明确未验项（需获主人授权后于私有 NAS/真机执行）
 
-```text
-2026-12-29 / b3c1bb1 / N-01（外部最小子集复核）/ PASS（仅子集）
-开发机离线环境 / 合成音频 + 脱敏离线 fixture（无 NAS、无云服务、无真实歌曲）
-执行 test_m1_library_vertical.py + test_m2_capacity_and_24h.py 与 m1-demo；
-实际结果：7 项测试通过；m1-demo 产出 3 唯一可用录音、2 自动匹配、1 仅本地、1 仅平台、2 发言槽共 4 句；
-未验项：未覆盖全量 tests_py、前端测试、真实联网匹配、真实 DeepSeek、真实合成、24h 全天渲染与 N-02..N-08。
-```
-
----
-
-## 明确未验项（需后续代码补齐或目标真机/主人授权后按 `N-02`–`N-08` 验收）
-
-1. **代码层未闭环项（见 [`ROADMAP.md`](ROADMAP.md) 与 [`ARCHITECTURE.md`](ARCHITECTURE.md)）**：`E-03` worker 接入 `library.py` 快照；`E-05` `deepseek_editor.py` 对齐 `system_v3` 字段与逐句 `factIds`；`E-06` `tts_exchange.py` 清单用途校验与独立审批/撤销；`E-07` 生产渲染统一 48 kHz 交叠内核与移除 `evergreen` 90s 演示音；`E-08` worker 写稿/导出拆分、长任务全程续租与 Compose 透传 `RADIO_WORKER_POOL_ID`/`RADIO_WORKER_INTERVAL_SEC`。
-2. **真实 NAS 硬件（x86_64 / arm64，`N-02`/`N-05`/`N-07`）**：24 小时全天连续编码墙钟耗时（目标 ≥12×）、RSS 内存峰值、磁盘水位、备份恢复演练与宿主机反代 Range 吞吐。
-3. **真机浏览器与扬声器（`N-06`）**：双设备直播位置差（≤2s）、iOS/macOS Safari 下 30s MP4 原生 `loop` 跨界无缝度、横竖屏旋转、锁屏与人耳听审随画房间声。
-4. **外部授权服务与正式声线（`N-04`/`N-08`）**：真实 DeepSeek API、NAS 端 `google-colab-cli==0.8.1` + Drive `drive.file` 实传与清理器、本机 `@music163/ncm-cli@0.1.7` 同步，以及获准正式角色声线的独立听审与本机审批。
+1. **新版 32 分钟试听导演单（H1/H2）**：需主人确认后消耗 DeepSeek API 与 Colab T4 配额，使用已核准曲目安全窗及专用器乐底乐生成独立候选试听带（不覆盖当前线上指针），交由主人耳机/手机外放人工听审确认。
+2. **真实全天影子生产与压测（H4）**：先核对已获准曲库时长与七时段容量缺口，在隔离影子 revision 上实测 NAS 24h 墙钟、RSS 峰值、临时空间、跨零点与隔离回滚演练。
+3. **Han960 真机多语小批与日批（F4）**：获准后于 NAS `tts-runner` 实跑并分项记录排卡/初始化/传输/加载/AR/声码器/回传/释放耗时与配额消耗。

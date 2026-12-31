@@ -92,6 +92,8 @@ def build_han960_model_settings(profile: dict[str, Any]) -> dict[str, Any]:
     weights_sha = str(profile.get("weightsSha256") or "").strip().lower()
     _require(bool(re.fullmatch(r"[0-9a-f]{64}", weights_sha)), "han960-w8 requires 64-hex weightsSha256")
     t4 = load_t4_profile()
+    conf = t4.get("confirmation") or {}
+    cd = t4.get("chosen_decode") or [4, 1000]
     return {
         "provider": "han960-w8",
         "model": str(profile.get("model") or han_job.MODEL),
@@ -100,6 +102,8 @@ def build_han960_model_settings(profile: dict[str, Any]) -> dict[str, Any]:
         "tokenizerMapVersion": str(profile.get("tokenizerMapVersion") or DEFAULT_TOKENIZER_MAP_VERSION),
         "inferenceVersion": str(profile.get("inferenceVersion") or DEFAULT_INFERENCE_VERSION),
         "splitVersion": str(profile.get("splitVersion") or DEFAULT_SPLIT_VERSION),
+        "backboneSchedule": f"{conf.get('batch', 64)}->{conf.get('shrink', 16)}",
+        "vocoderBudget": f"{cd[0]}/{cd[1]}",
         "t4Profile": t4,
         "streaming": False,
     }
