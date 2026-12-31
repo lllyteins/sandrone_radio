@@ -97,10 +97,12 @@ def test_w2_1_production_render_balances_36s_day_and_passes_strict_publish(tmp_p
 
     t1_path = cfg.music_dir / "t1.wav"
     t2_path = cfg.music_dir / "t2.wav"
+    t3_path = cfg.music_dir / "t3_backup.wav"
     _make_sine_wav(t1_path, 1200.0, 8.0, sr=48000, ch=2, amp=0.4)
     _make_sine_wav(t2_path, 880.0, 6.0, sr=48000, ch=2, amp=0.4)
+    # Compliant 10s backup filler track (distinct recording/work/artist, allowed in evening) + 2s room_tone = exact 12s balance!
+    _make_sine_wav(t3_path, 1040.0, 10.0, sr=48000, ch=2, amp=0.4)
     _make_sine_wav(assets_dir / "stinger_wood.wav", 660.0, 6.0, sr=48000, ch=2, amp=0.4)
-    # 1s loopable room tone to balance the 12s deficit (10s omitted music_only + 2s overlap)
     _make_sine_wav(assets_dir / "room_tone.wav", 200.0, 1.0, sr=48000, ch=2, amp=0.15)
 
     now = "2026-12-29T00:00:00Z"
@@ -108,6 +110,7 @@ def test_w2_1_production_render_balances_36s_day_and_passes_strict_publish(tmp_p
     sh = compute_script_hash(txt)
     conn = connect_db(cfg.db_path)
     try:
+        conn.execute("INSERT INTO pools (id, name, description, is_active, is_emergency, created_at) VALUES ('default','default','',1,0,?)", (now,))
         conn.execute(
             "INSERT INTO tracks (id, recording_key, work_key, rel_path, content_hash, bytes, mtime_ns, duration_samples_48k, title, artist, playable, updated_at) VALUES ('t1','r1','w1','t1.wav',?,1000,1,?,'T1','A',1,?)",
             (hashlib.sha256(t1_path.read_bytes()).hexdigest(), 8 * SAMPLE_RATE_48K, now),
@@ -115,6 +118,14 @@ def test_w2_1_production_render_balances_36s_day_and_passes_strict_publish(tmp_p
         conn.execute(
             "INSERT INTO tracks (id, recording_key, work_key, rel_path, content_hash, bytes, mtime_ns, duration_samples_48k, title, artist, playable, updated_at) VALUES ('t2','r2','w2','t2.wav',?,1000,1,?,'T2','B',1,?)",
             (hashlib.sha256(t2_path.read_bytes()).hexdigest(), 6 * SAMPLE_RATE_48K, now),
+        )
+        conn.execute(
+            "INSERT INTO tracks (id, recording_key, work_key, rel_path, content_hash, bytes, mtime_ns, duration_samples_48k, title, artist, playable, updated_at) VALUES ('t3','r3','w3','t3_backup.wav',?,1000,1,?,'T3 Backup','C',1,?)",
+            (hashlib.sha256(t3_path.read_bytes()).hexdigest(), 10 * SAMPLE_RATE_48K, now),
+        )
+        conn.execute(
+            "INSERT INTO pool_members (pool_id, track_id, weight, banned, favorite, allowed_dayparts_json, holiday_tags_json, mood, is_vocal, energy, source_work, intro_safe_ms, updated_at) VALUES ('default','t3',1.0,0,0,'[]','[]','calm',0,0.4,'',0,?)",
+            (now,),
         )
         conn.execute(
             "INSERT INTO voice_takes (cache_key, take_id, script_hash, voice_version, model_settings_hash, wav_rel_path, duration_ms, peak_db, sample_rate, channels, publishable, purpose, approved_at, approved_by, created_at) VALUES ('ck-w2-v1','tk-w2-v1',?,'v1','ms',?,6000,-3.0,24000,1,1,'production',?,'owner',?)",

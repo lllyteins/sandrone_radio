@@ -52,8 +52,10 @@ def _load_active_published(config: RadioConfig, clock_ms: int) -> dict[str, Any]
 
 def _project_public_event(ev: dict[str, Any], status: str) -> dict[str, Any]:
     """
-    Strict whitelist projection for listener APIs:
-    - NEVER exposes directorNote, arrangementNote, internal paths, or admin fields.
+    Strict whitelist projection shared by /api/v1/now AND /api/v1/schedule (E3):
+    - NEVER exposes directorNote, arrangementNote, internal paths, bed paths, or admin fields.
+    - Exposes mutually exclusive foreground startMs/endMs PLUS additive audio timing
+      (audioStartMs, audioEndMs, foregroundStartMs, overlapIntroMs, overlapOutroMs).
     - Future/current events ONLY expose public teaser (or fallback "台标 · 即将播出" for B).
     - Past events may include spokenLines for transcript review.
     """
@@ -61,14 +63,25 @@ def _project_public_event(ev: dict[str, Any], status: str) -> dict[str, Any]:
     if not teaser and ev.get("kind") == "B":
         teaser = "台标 · 即将播出"
 
+    start_ms = int(ev["startMs"])
+    end_ms = int(ev["endMs"])
+    audio_start_ms = int(ev.get("audioStartMs", start_ms))
+    audio_end_ms = int(ev.get("audioEndMs", end_ms))
+    fg_start_ms = int(ev.get("foregroundStartMs", start_ms))
+
     out: dict[str, Any] = {
         "id": ev["id"],
         "kind": ev["kind"],
         "title": ev["title"],
         "subtitle": ev.get("subtitle"),
         "stationTime": ev.get("stationTime", ""),
-        "startMs": int(ev["startMs"]),
-        "endMs": int(ev["endMs"]),
+        "startMs": start_ms,
+        "endMs": end_ms,
+        "audioStartMs": audio_start_ms,
+        "audioEndMs": audio_end_ms,
+        "foregroundStartMs": fg_start_ms,
+        "overlapIntroMs": int(ev.get("overlapIntroMs", 0)),
+        "overlapOutroMs": int(ev.get("overlapOutroMs", 0)),
         "isSpecial": bool(ev.get("isSpecial", False)),
         "status": status,
     }
@@ -79,6 +92,34 @@ def _project_public_event(ev: dict[str, Any], status: str) -> dict[str, Any]:
         if status == "past" and ev.get("spokenLines"):
             out["spokenLines"] = list(ev["spokenLines"])
     return out
+
+
+def _project_public_mix_windows(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Strict public whitelist for mixWindows (no internal bed paths or admin fields)."""
+    out: list[dict[str, Any]] = []
+    for w in manifest.get("mixWindows") or []:
+        mode = str(w.get("mode") or "")
+        if mode not in ("intro", "outro", "bed"):
+            continue
+        out.append(
+            {
+                "mode": mode,
+                "startMs": int(w["startMs"]),
+                "endMs": int(w["endMs"]),
+                "hostId": w.get("hostId"),
+                "musicId": w.get("musicId"),
+            }
+        )
+    return out
+
+
+def _compute_cycle_id(pub: dict[str, Any], server_now_ms: int) -> str:
+    duration_ms = int(pub["duration_ms"])
+    base_start = int(pub["day_start_ms"])
+    if duration_ms <= 0 or duration_ms >= 86_000_000:
+        return f"{pub['service_date']}:{pub['revision']}"
+    cycle_idx = (server_now_ms - base_start) // duration_ms
+    return f"{pub['service_date']}:{pub['revision']}:c{cycle_idx}"
 
 
 def _compute_cycle_window(pub: dict[str, Any], server_now_ms: int) -> tuple[int, int, int]:
@@ -187,11 +228,13 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
                     "dayStartMs": None,
                     "dayEndMs": None,
                     "revision": None,
+                    "cycleId": None,
                     "mode": "offline",
                     "mediaUrl": None,
                     "durationMs": 0,
                     "current": None,
                     "next": None,
+                    "mixWindows": [],
                     "windowCursor": 0,
                 },
                 headers={"Cache-Control": "no-store"},
@@ -205,12 +248,15 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
         current_ev = None
         next_ev = None
         current_idx = 0
+        is_short_loop = int(pub["duration_ms"]) < 86_000_000
         for idx, ev in enumerate(events):
             if int(ev["startMs"]) <= offset_ms < int(ev["endMs"]):
                 current_ev = _project_public_event(ev, "current")
                 current_idx = idx
                 if idx + 1 < len(events):
                     next_ev = _project_public_event(events[idx + 1], "future")
+                elif is_short_loop and len(events) > 0:
+                    next_ev = _project_public_event(events[0], "future")
                 break
 
         payload = {
@@ -220,11 +266,13 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
             "dayStartMs": day_start_ms,
             "dayEndMs": day_end_ms,
             "revision": pub["revision"],
+            "cycleId": _compute_cycle_id(pub, now_ms),
             "mode": pub["mode"],
             "mediaUrl": f"/media/{pub['service_date']}/{pub['revision']}/day.m4a",
             "durationMs": int(pub["duration_ms"]),
             "current": current_ev,
             "next": next_ev,
+            "mixWindows": _project_public_mix_windows(manifest),
             "windowCursor": current_idx,
         }
         return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
@@ -359,6 +407,7 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
                 "nextCursor": next_cursor,
                 "items": page,
                 "specials": specials,
+                "mixWindows": _project_public_mix_windows(manifest),
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -405,28 +454,31 @@ def create_app(config: RadioConfig | None = None, clock_fn=_now_ms) -> FastAPI:
                 offset_ms = dur_ms
             allowed_ceiling_ms = min(toMs, offset_ms + 5_000)
 
+        # Guard against toMs < fromMs empty-polling trap on short cycle rollover
+        effective_to_ms = max(fromMs, allowed_ceiling_ms) if allowed_ceiling_ms < fromMs else allowed_ceiling_ms
         matched = []
-        for cue in data.get("cues", []):
-            c_start = int(cue["startMs"])
-            c_hide = int(cue["hideMs"])
-            if c_hide > fromMs and c_start <= allowed_ceiling_ms:
-                matched.append(
-                    {
-                        "id": cue["id"],
-                        "eventId": cue["eventId"],
-                        "startMs": c_start,
-                        "spokenEndMs": int(cue["spokenEndMs"]),
-                        "hideMs": c_hide,
-                        "text": cue["text"],
-                    }
-                )
+        if allowed_ceiling_ms >= fromMs:
+            for cue in data.get("cues", []):
+                c_start = int(cue["startMs"])
+                c_hide = int(cue["hideMs"])
+                if c_hide > fromMs and c_start <= allowed_ceiling_ms:
+                    matched.append(
+                        {
+                            "id": cue["id"],
+                            "eventId": cue["eventId"],
+                            "startMs": c_start,
+                            "spokenEndMs": int(cue["spokenEndMs"]),
+                            "hideMs": c_hide,
+                            "text": cue["text"],
+                        }
+                    )
 
         return JSONResponse(
             content={
                 "serviceDate": svc_date,
                 "revision": revision,
                 "fromMs": fromMs,
-                "toMs": allowed_ceiling_ms,
+                "toMs": effective_to_ms,
                 "cues": matched,
             },
             headers={"Cache-Control": "no-store"},

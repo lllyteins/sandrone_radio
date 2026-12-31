@@ -20,6 +20,9 @@ interface LiveReceiverProps {
   isPlaying: boolean;
   currentEvent: LivePublicEvent | null;
   nextEvent: LivePublicEvent | null;
+  musicBedLabel?: string | null;
+  trackElapsedMs?: number | null;
+  trackDurationMs?: number | null;
   currentTimeMs: number;
   /** Maximum seekable position (<= current live station position; never seek into future) */
   maxSeekMs: number;
@@ -51,6 +54,9 @@ export function LiveReceiver({
   isPlaying,
   currentEvent,
   nextEvent,
+  musicBedLabel = null,
+  trackElapsedMs = null,
+  trackDurationMs = null,
   currentTimeMs,
   maxSeekMs,
   durationMs,
@@ -211,9 +217,19 @@ export function LiveReceiver({
             <div className="receiver-meta__title">
               {currentEvent ? currentEvent.title : isOffline ? '暂无可播节目' : '第七频段 · 炉边工坊'}
             </div>
+            {musicBedLabel && (
+              <div className="receiver-meta__bed" data-testid="music-bed-indicator">
+                <span className="receiver-meta__bed-dot" aria-hidden="true" />
+                <span>{musicBedLabel}</span>
+              </div>
+            )}
             <div className="receiver-meta__sub">
               {currentEvent?.kind === 'M' && currentEvent.credit
-                ? `${currentEvent.credit}${nextEvent ? ` · 下一项：${nextEvent.title}` : ''}`
+                ? `${currentEvent.credit}${
+                    trackElapsedMs !== null && trackDurationMs !== null && trackDurationMs > 0
+                      ? ` · 曲目 ${formatDurationMs(trackElapsedMs)}/${formatDurationMs(trackDurationMs)}`
+                      : ''
+                  }${nextEvent ? ` · 下一项：${nextEvent.title}` : ''}`
                 : nextEvent
                   ? `下一项：${nextEvent.title}`
                   : isOffline
