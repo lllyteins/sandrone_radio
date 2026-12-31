@@ -14,7 +14,7 @@ from typing import Any, Callable
 import httpx
 
 from .db import db_session, init_db
-from .scheduler import SAMPLE_RATE_48K, daypart_for_minute
+from .scheduler import SAMPLE_RATE_48K, daypart_for_minute, segment_for_minute
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 SYSTEM_PROMPT_V1_PATH = PROMPTS_DIR / "system_v1.txt"
@@ -22,6 +22,19 @@ SYSTEM_PROMPT_V2_PATH = PROMPTS_DIR / "system_v2.txt"
 SYSTEM_PROMPT_V3_PATH = PROMPTS_DIR / "system_v3.txt"
 SYSTEM_PROMPT_V4_PATH = PROMPTS_DIR / "system_v4.txt"
 PLAN_DAY_PROMPT_V4_PATH = PROMPTS_DIR / "plan_day_v4.txt"
+
+VALIDATOR_VERSION = "v4.2"
+PLANNER_VERSION = "plan_day_v4.1"
+ALLOWED_ANGLE_PURPOSES = {"daily", "curation", "detail", "bridge", "culture"}
+ALLOWED_SHEET_ROOT_KEYS = {"dayFocus", "sections", "thread"}
+ALLOWED_SECTION_KEYS = {"sectionId", "angles", "holdReason"}
+ALLOWED_ANGLE_KEYS = {"purpose", "reason", "factIds"}
+ALLOWED_THREAD_KEYS = {"threadId", "beats"}
+ALLOWED_BEAT_KEYS = {"sectionId", "beat", "change", "standaloneFallback"}
+
+
+class FrozenModelMismatchError(ValueError):
+    """Raised when attempting to re-script an already frozen/published revision with a different provider/model."""
 
 ALLOWED_SLOT_KEYS = {
     "slotId",
@@ -525,24 +538,756 @@ def _group_slots_without_crossing_daypart(
     max_batch_size: int = 6,
 ) -> list[list[dict[str, Any]]]:
     """
-    Group slots into batches that NEVER cross a daypart boundary or a 60-minute scene window.
+    Group slots into batches that NEVER cross:
+    - a daypart boundary,
+    - a 60-minute scene window,
+    - max_batch_size, OR
+    - an intra-batch `requires` dependency boundary (C3 #1 fix: prerequisite A is always
+      submitted, validated, and replayed before building the batch containing dependent B!).
     """
     batches: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
+    current_ids: set[str] = set()
     for spec in slot_specs:
         if not current:
             current.append(spec)
+            current_ids.add(spec["slotId"])
             continue
         same_dp = current[0]["daypart"] == spec["daypart"]
         within_hour = (int(spec["localMinute"]) - int(current[0]["localMinute"])) < 60
-        if same_dp and within_hour and len(current) < max_batch_size:
+        reqs = {
+            str(r)
+            for r in ((spec.get("editorialBrief") or {}).get("requires") or [])
+            if r
+        }
+        depends_on_current = bool(reqs & current_ids)
+        if same_dp and within_hour and len(current) < max_batch_size and not depends_on_current:
             current.append(spec)
+            current_ids.add(spec["slotId"])
         else:
             batches.append(current)
             current = [spec]
+            current_ids = {spec["slotId"]}
     if current:
         batches.append(current)
     return batches
+
+
+def validate_editorial_sheet(
+    raw_content: str,
+    sheet_input: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """
+    Programmatic hard validator for plan_day_v4 daily editorial sheet output (C2 #2).
+    Validates exact sectionId order, 0-3 angles per section, section-scoped factIds,
+    and optional single story thread (2-3 beats in strict open -> [advance] -> close chronological order).
+    """
+    if not raw_content or not raw_content.strip():
+        return None, ["blank editorial sheet response"]
+    try:
+        parsed = json.loads(raw_content)
+    except json.JSONDecodeError as exc:
+        return None, [f"invalid editorial sheet JSON: {exc}"]
+    if not isinstance(parsed, dict):
+        return None, ["editorial sheet root must be a JSON object"]
+
+    errors: list[str] = []
+    extra_root = set(parsed.keys()) - ALLOWED_SHEET_ROOT_KEYS
+    if extra_root:
+        errors.append(f"unexpected root keys: {sorted(extra_root)}")
+
+    day_focus = parsed.get("dayFocus")
+    if not isinstance(day_focus, str) or not day_focus.strip():
+        errors.append("dayFocus must be a non-empty string")
+
+    input_sections = list(sheet_input.get("sections") or [])
+    expected_ids = [s["sectionId"] for s in input_sections]
+    section_pos = {sid: i for i, sid in enumerate(expected_ids)}
+    allowed_facts_by_sec = {
+        s["sectionId"]: {f["factId"] for f in (s.get("availableFacts") or [])}
+        for s in input_sections
+    }
+
+    out_sections = parsed.get("sections")
+    if not isinstance(out_sections, list):
+        errors.append("sections must be a list")
+        return None, errors
+
+    actual_ids = [s.get("sectionId") if isinstance(s, dict) else None for s in out_sections]
+    if actual_ids != expected_ids:
+        errors.append(f"sectionId order/set mismatch: got {actual_ids}, expected {expected_ids}")
+        return None, errors
+
+    for sec in out_sections:
+        sid = sec["sectionId"]
+        extra_s = set(sec.keys()) - ALLOWED_SECTION_KEYS
+        if extra_s:
+            errors.append(f"{sid}: unexpected section keys {sorted(extra_s)}")
+        hold_reason = sec.get("holdReason", "")
+        if not isinstance(hold_reason, str):
+            errors.append(f"{sid}: holdReason must be a string")
+        angles = sec.get("angles")
+        if not isinstance(angles, list) or len(angles) > 3:
+            errors.append(f"{sid}: angles must be a list of 0..3 items")
+            continue
+        sec_allowed_facts = allowed_facts_by_sec[sid]
+        seen_reasons: set[str] = set()
+        for a_idx, ang in enumerate(angles):
+            if not isinstance(ang, dict):
+                errors.append(f"{sid}.angles[{a_idx}]: must be an object")
+                continue
+            extra_a = set(ang.keys()) - ALLOWED_ANGLE_KEYS
+            if extra_a:
+                errors.append(f"{sid}.angles[{a_idx}]: unexpected keys {sorted(extra_a)}")
+            purpose = ang.get("purpose")
+            if purpose not in ALLOWED_ANGLE_PURPOSES:
+                errors.append(f"{sid}.angles[{a_idx}]: invalid purpose {purpose!r}")
+            reason = ang.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                errors.append(f"{sid}.angles[{a_idx}]: reason must be non-empty")
+            else:
+                norm_r = reason.strip()
+                if norm_r in seen_reasons:
+                    errors.append(f"{sid}.angles[{a_idx}]: duplicate angle reason")
+                seen_reasons.add(norm_r)
+            fids = ang.get("factIds")
+            if not isinstance(fids, list):
+                errors.append(f"{sid}.angles[{a_idx}]: factIds must be a list")
+            else:
+                bad_fids = [fid for fid in fids if fid not in sec_allowed_facts]
+                if bad_fids:
+                    errors.append(f"{sid}.angles[{a_idx}]: unknown or cross-section factIds {bad_fids}")
+
+    thread = parsed.get("thread")
+    if thread is not None:
+        if not isinstance(thread, dict):
+            errors.append("thread must be null or an object")
+        else:
+            extra_t = set(thread.keys()) - ALLOWED_THREAD_KEYS
+            if extra_t:
+                errors.append(f"thread: unexpected keys {sorted(extra_t)}")
+            tid = thread.get("threadId")
+            if not isinstance(tid, str) or not tid.strip():
+                errors.append("thread.threadId must be a non-empty string")
+            beats = thread.get("beats")
+            if not isinstance(beats, list) or len(beats) not in (2, 3):
+                errors.append("thread.beats must contain 2 or 3 beats")
+            else:
+                expected_beat_seq = ["open", "close"] if len(beats) == 2 else ["open", "advance", "close"]
+                prev_pos = -1
+                for b_idx, b in enumerate(beats):
+                    if not isinstance(b, dict):
+                        errors.append(f"thread.beats[{b_idx}]: must be an object")
+                        continue
+                    extra_b = set(b.keys()) - ALLOWED_BEAT_KEYS
+                    if extra_b:
+                        errors.append(f"thread.beats[{b_idx}]: unexpected keys {sorted(extra_b)}")
+                    b_sid = b.get("sectionId")
+                    if b_sid not in section_pos:
+                        errors.append(f"thread.beats[{b_idx}]: unknown sectionId {b_sid!r}")
+                    else:
+                        pos = section_pos[b_sid]
+                        if pos <= prev_pos:
+                            errors.append(
+                                f"thread.beats[{b_idx}]: sectionId {b_sid!r} violates strictly increasing chronological order"
+                            )
+                        prev_pos = pos
+                    if b.get("beat") != expected_beat_seq[b_idx]:
+                        errors.append(
+                            f"thread.beats[{b_idx}]: beat must be {expected_beat_seq[b_idx]!r}, got {b.get('beat')!r}"
+                        )
+                    if not isinstance(b.get("change"), str) or not str(b.get("change")).strip():
+                        errors.append(f"thread.beats[{b_idx}]: change must be non-empty")
+                    if not isinstance(b.get("standaloneFallback"), str) or not str(b.get("standaloneFallback")).strip():
+                        errors.append(f"thread.beats[{b_idx}]: standaloneFallback must be non-empty")
+
+    if errors:
+        return None, errors
+    return parsed, []
+
+
+def fixture_plan_day_provider(
+    _plan_prompt: str,
+    sheet_input: dict[str, Any],
+    _retry_feedback: dict[str, list[str]] | None = None,
+) -> tuple[str, str]:
+    """
+    Deterministic offline TEST/FIXTURE daily planner running through the exact same
+    plan_day_v4 input/validation/mapping path (never hand-injected briefs).
+    """
+    service_date = str(sheet_input.get("serviceDate") or "2027-01-01")
+    recent_topics = set(sheet_input.get("recentTopics") or [])
+    focus_bank = [
+        "以听点反差和短串留白为主的一天",
+        "留意手边小零件与乐器织体的一天",
+        "少寒暄、把过渡交给编曲落差的一天",
+        "从慢热器乐到入夜回收小事的一天",
+        "把说话收短、把完整乐段留给房间的一天",
+        "留意曲间转折与细微手边动作的一天",
+        "安静挑曲、只说真正有意思的一处细节",
+    ]
+    seed_int = int(hashlib.sha256(service_date.encode("utf-8")).hexdigest()[:8], 16)
+    day_focus = focus_bank[seed_int % len(focus_bank)]
+    for offset in range(len(focus_bank)):
+        cand = focus_bank[(seed_int + offset) % len(focus_bank)]
+        if cand not in recent_topics:
+            day_focus = cand
+            break
+
+    dp_daily_angles = {
+        "late_night": "夜深只留一盏小灯，少说两句把长曲留给房间",
+        "dawn": "清晨第一壶水刚开，先让低亮度器乐把房间叫醒",
+        "morning": "上午摊开图纸干活间隙，简短交代手边顺手的事",
+        "noon": "午间茶歇换一口气，不急着把话说满",
+        "afternoon": "午后整理桌面与旧纸卷，挑一件不起眼的小判断",
+        "evening": "傍晚刚从外面回来，把凉气和路过的小细节留在门口",
+        "night": "入夜坐回炉边，慢慢听完几首耐听的编配",
+    }
+    sections_in = list(sheet_input.get("sections") or [])
+    sections_out: list[dict[str, Any]] = []
+    for idx, sec in enumerate(sections_in):
+        sid = sec["sectionId"]
+        dp = sec["daypart"]
+        avail_facts = list(sec.get("availableFacts") or [])
+        angles: list[dict[str, Any]] = []
+        if avail_facts:
+            f0 = avail_facts[0]
+            angles.append(
+                {
+                    "purpose": "detail",
+                    "reason": f"只讲已核实的{f0['fieldName']}听点，不延伸未证实背景",
+                    "factIds": [f0["factId"]],
+                }
+            )
+        if sec.get("hasPairVerified"):
+            angles.append(
+                {
+                    "purpose": "curation",
+                    "reason": "保留紧邻两首之间的节奏与音色落差，说明为何中间不垫歌",
+                    "factIds": [],
+                }
+            )
+        angles.append(
+            {
+                "purpose": "daily",
+                "reason": dp_daily_angles.get(dp, "简短交代眼下手边的小事，不必强行报曲"),
+                "factIds": [],
+            }
+        )
+        if len(angles) < 3:
+            angles.append(
+                {
+                    "purpose": "bridge",
+                    "reason": "极短过门承接，两句以内把空间还给音乐",
+                    "factIds": [],
+                }
+            )
+        sections_out.append(
+            {
+                "sectionId": sid,
+                "angles": angles[:3],
+                "holdReason": "连播反差明显或深夜长曲段尽量不插话",
+            }
+        )
+
+    thread_obj = None
+    if len(sections_in) >= 3:
+        # Pick 3 spaced sections (or 2 if tight) in strictly increasing chronological order
+        s_open = sections_in[min(1, len(sections_in) - 3)]["sectionId"]
+        s_adv = sections_in[len(sections_in) // 2]["sectionId"]
+        s_close = sections_in[-1]["sectionId"]
+        tid_suffix = service_date.replace("-", "")[-4:]
+        if len({s_open, s_adv, s_close}) == 3:
+            thread_obj = {
+                "threadId": f"drawer-{tid_suffix}",
+                "beats": [
+                    {
+                        "sectionId": s_open,
+                        "beat": "open",
+                        "change": "发现桌边抽屉差一点关不严，拿空里面的物件还是差一点",
+                        "standaloneFallback": "手边那只抽屉总是差一点才关得严，先放着不管。",
+                    },
+                    {
+                        "sectionId": s_adv,
+                        "beat": "advance",
+                        "change": "回头细看才发现抽屉背后贴了张纸条，原来是故意留的缝",
+                        "standaloneFallback": "刚发现抽屉背后贴着张纸，原来是有人特意留了条缝。",
+                    },
+                    {
+                        "sectionId": s_close,
+                        "beat": "close",
+                        "change": "夜里收工把东西归位，照原样给它留回那条缝",
+                        "standaloneFallback": "收工把工具放回抽屉，顺手给它留了条透气的缝。",
+                    },
+                ],
+            }
+
+    return (
+        json.dumps({"dayFocus": day_focus, "sections": sections_out, "thread": thread_obj}, ensure_ascii=False),
+        "stop",
+    )
+
+
+def _build_degraded_editorial_sheet(
+    sheet_input: dict[str, Any],
+    reasons: list[str],
+) -> dict[str, Any]:
+    """Minimal audited fallback sheet when planner fails or budget is zero (C2 #2)."""
+    recent = set(sheet_input.get("recentTopics") or [])
+    fallback_focus = "以音乐为主、仅保留独立短观察与已核实听点"
+    if fallback_focus in recent:
+        fallback_focus = f"以音乐为主的克制编排（{sheet_input.get('serviceDate', '')}）"
+    sections_out = []
+    for sec in sheet_input.get("sections") or []:
+        angles = []
+        avail_facts = list(sec.get("availableFacts") or [])
+        if avail_facts:
+            angles.append(
+                {
+                    "purpose": "detail",
+                    "reason": "仅陈述已核实曲目听点",
+                    "factIds": [avail_facts[0]["factId"]],
+                }
+            )
+        angles.append({"purpose": "bridge", "reason": "简短换盘承接，无强造话题", "factIds": []})
+        sections_out.append(
+            {
+                "sectionId": sec["sectionId"],
+                "angles": angles[:2],
+                "holdReason": "策划降级模式，素材不足时直接留白给音乐",
+            }
+        )
+    return {
+        "dayFocus": fallback_focus,
+        "sections": sections_out,
+        "thread": None,
+        "degradedReason": list(reasons),
+    }
+
+
+def _map_editorial_sheet_to_slot_briefs(
+    sheet: dict[str, Any],
+    sections_meta: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """
+    Deterministically map validated daily editorialSheet angles & thread beats to per-slot
+    read-only editorialBriefs (C2 #3). Never writes to plan_events.budget_json.
+    """
+    brief_by_slot: dict[str, dict[str, Any]] = {}
+    sec_by_id = {s["sectionId"]: s for s in sheet.get("sections") or []}
+    meta_by_id = {m["sectionId"]: m for m in sections_meta}
+
+    # First map thread beats to chosen well-spaced slots (if thread exists)
+    thread = sheet.get("thread")
+    thread_slot_assignments: dict[str, dict[str, Any]] = {}
+    if isinstance(thread, dict) and thread.get("beats"):
+        prev_beat_slot_id: str | None = None
+        tid = str(thread["threadId"])
+        for b in thread["beats"]:
+            meta = meta_by_id.get(b["sectionId"])
+            if not meta or not meta["slots"]:
+                continue
+            # Prefer a non-special standard/middle slot in that section
+            slot_list = meta["slots"]
+            chosen_slot = slot_list[len(slot_list) // 2]
+            for s in slot_list:
+                if s.get("slotTier") == "standard":
+                    chosen_slot = s
+                    break
+            sid = chosen_slot["slotId"]
+            thread_slot_assignments[sid] = {
+                "purpose": "daily",
+                "reason": str(b["change"]),
+                "threadId": tid,
+                "beat": str(b["beat"]),
+                "requires": [prev_beat_slot_id] if prev_beat_slot_id else [],
+                "standaloneFallback": str(b["standaloneFallback"]),
+                "angleFactIds": [],
+            }
+            prev_beat_slot_id = sid
+
+    # Next map section angles deterministically across remaining slots with rolling variety
+    purpose_roll_order = ("daily", "curation", "detail", "bridge", "culture")
+    global_slot_idx = 0
+    for meta in sections_meta:
+        sec_id = meta["sectionId"]
+        sec_out = sec_by_id.get(sec_id) or {"angles": [], "holdReason": ""}
+        angles = list(sec_out.get("angles") or [])
+        for local_idx, slot in enumerate(meta["slots"]):
+            sid = slot["slotId"]
+            slot_fact_ids = set(slot.get("allowedFactIds") or [])
+            if sid in thread_slot_assignments:
+                t_assign = thread_slot_assignments[sid]
+                brief_by_slot[sid] = {
+                    "sectionId": sec_id,
+                    "purpose": t_assign["purpose"],
+                    "reason": t_assign["reason"],
+                    "threadId": t_assign["threadId"],
+                    "beat": t_assign["beat"],
+                    "requires": list(t_assign["requires"]),
+                    "standaloneFallback": t_assign["standaloneFallback"],
+                    "canBack": bool(slot["canBack"]),
+                    "canPre": bool(slot["canPre"]),
+                    "pairVerified": bool(slot["pairVerified"]),
+                    "maxOverlapMs": int(slot["safeIntroMs"]) if slot["canPre"] else 0,
+                    "allowedFactIds": list(slot.get("allowedFactIds") or []),
+                }
+                global_slot_idx += 1
+                continue
+
+            # Pick an eligible angle for this slot (respecting fact intersection & pairVerified!)
+            chosen_angle: dict[str, Any] | None = None
+            if angles:
+                # Try rotating across angles for diversity, preferring detail when slot has matching facts
+                eligible_angles = []
+                for ang in angles:
+                    afids = [fid for fid in (ang.get("factIds") or []) if fid in slot_fact_ids]
+                    if ang["purpose"] == "detail" and (ang.get("factIds") and not afids):
+                        continue
+                    if ang["purpose"] == "curation" and not (slot["pairVerified"] or slot["canBack"] or slot["canPre"]):
+                        continue
+                    eligible_angles.append((ang, afids))
+                if eligible_angles:
+                    # Short bridges prefer bridge/curation/detail; standard prefers daily/detail/curation
+                    pick_idx = (global_slot_idx + local_idx) % len(eligible_angles)
+                    chosen_angle, matched_fids = eligible_angles[pick_idx]
+                    if slot.get("slotTier") == "short":
+                        for ang, af in eligible_angles:
+                            if ang["purpose"] == "bridge":
+                                chosen_angle, matched_fids = ang, af
+                                break
+                else:
+                    matched_fids = []
+            else:
+                matched_fids = []
+
+            if chosen_angle is not None:
+                purpose = str(chosen_angle["purpose"])
+                reason = str(chosen_angle["reason"])
+            else:
+                fallback_p = purpose_roll_order[global_slot_idx % len(purpose_roll_order)]
+                if fallback_p == "detail" and not slot_fact_ids:
+                    fallback_p = "daily"
+                if fallback_p == "curation" and not slot["pairVerified"]:
+                    fallback_p = "bridge"
+                purpose = "bridge" if slot.get("slotTier") == "short" else fallback_p
+                reason = str(sec_out.get("holdReason") or "简短承接，把空间留给音乐")
+
+            brief_by_slot[sid] = {
+                "sectionId": sec_id,
+                "purpose": purpose,
+                "reason": reason,
+                "threadId": None,
+                "requires": [],
+                "canBack": bool(slot["canBack"]),
+                "canPre": bool(slot["canPre"]),
+                "pairVerified": bool(slot["pairVerified"]),
+                "maxOverlapMs": int(slot["safeIntroMs"]) if slot["canPre"] else 0,
+                "allowedFactIds": list(slot.get("allowedFactIds") or []),
+                "suggestedFactIds": list(matched_fids),
+            }
+            global_slot_idx += 1
+
+    return brief_by_slot
+
+
+def ensure_editorial_sheet(
+    db_path: Path,
+    service_date: str,
+    revision: str,
+    *,
+    plan_provider_fn: ProviderCallable | None = None,
+    max_requests: int | None = None,
+    cfg: DeepSeekConfig | None = None,
+) -> dict[str, Any]:
+    """
+    C2 Daily Editorial Sheet step shared identically by CLI and Worker.
+    Runs after day_plan is frozen and BEFORE slot scripting:
+    - Uses ONLY published yesterday airedTail & past 7 published days recentTopics (never drafts).
+    - Validates output strictly against plan_day_v4 schema; falls back cleanly with audited degradedReason.
+    - Maps angles & thread beats into read-only briefBySlot without mutating plan_events.budget_json.
+    - Freezes editorialSheet into day_plans.summary_json; idempotent on resume (0 repeat cost).
+    """
+    init_db(db_path)
+    eff_cfg = cfg or load_deepseek_config()
+    plan_prompt = load_plan_day_prompt_v4()
+    plan_prompt_sha = hashlib.sha256(plan_prompt.encode("utf-8")).hexdigest()[:16]
+
+    with db_session(db_path) as conn:
+        plan = conn.execute(
+            "SELECT * FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, revision),
+        ).fetchone()
+        if not plan:
+            raise ValueError(f"DayPlan {service_date}/{revision} not found")
+
+        summary_doc = json.loads(plan["summary_json"] or "{}")
+        existing_sheet = summary_doc.get("editorialSheet")
+        if (
+            isinstance(existing_sheet, dict)
+            and existing_sheet.get("planInputHash") == plan["input_hash"]
+            and existing_sheet.get("planPromptSha") == plan_prompt_sha
+            and isinstance(existing_sheet.get("briefBySlot"), dict)
+            and existing_sheet.get("status") in ("ready", "degraded_fallback")
+        ):
+            return {
+                **existing_sheet,
+                "cached": True,
+                "apiRequestsUsed": 0,
+                "externalRequestsUsed": 0,
+            }
+
+        events = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM plan_events WHERE service_date = ? AND revision = ? ORDER BY seq ASC",
+                (service_date, revision),
+            ).fetchall()
+        ]
+        tracks_by_id = {
+            r["id"]: dict(r)
+            for r in conn.execute("SELECT id, work_key, title, artist FROM tracks").fetchall()
+        }
+        scoped_fact_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM fact_records
+                WHERE review_state = 'approved'
+                  AND valid_from <= ? AND valid_to >= ?
+                """,
+                (service_date, service_date),
+            ).fetchall()
+        ]
+        facts_by_scope: dict[str, list[dict[str, Any]]] = {}
+        for fr in scoped_fact_rows:
+            facts_by_scope.setdefault(fr["scope_id"], []).append(fr)
+
+        album_scope_by_rec: dict[str, str] = {}
+        for em in conn.execute(
+            "SELECT recording_version_id, album_id FROM external_matches WHERE state IN ('locked', 'auto_matched') AND album_id != ''"
+        ).fetchall():
+            album_scope_by_rec[em["recording_version_id"]] = f"album:ncm:{em['album_id']}"
+
+        # Yesterday's PUBLISHED airedTail ONLY (unpublished drafts are NEVER read as yesterday's memory!)
+        from datetime import timedelta as _td
+        d_obj = datetime.strptime(service_date, "%Y-%m-%d").date()
+        prev_date = (d_obj - _td(days=1)).strftime("%Y-%m-%d")
+        week_ago = (d_obj - _td(days=7)).strftime("%Y-%m-%d")
+
+        aired_tail: list[str] = []
+        prev_pub = conn.execute(
+            "SELECT revision FROM published_days WHERE service_date = ?",
+            (prev_date,),
+        ).fetchone()
+        if prev_pub:
+            tail_rows = conn.execute(
+                """
+                SELECT memory_note, teaser FROM plan_events
+                WHERE service_date = ? AND revision = ? AND kind IN ('L', 'P')
+                  AND (COALESCE(memory_note, '') != '' OR COALESCE(teaser, '') != '')
+                ORDER BY seq DESC LIMIT 3
+                """,
+                (prev_date, prev_pub["revision"]),
+            ).fetchall()
+            for tr in reversed(tail_rows):
+                note = str(tr["memory_note"] or tr["teaser"] or "").strip()
+                if note:
+                    aired_tail.append(note)
+
+        # Past 7 PUBLISHED days' topic deduplication summary (never drafts)
+        recent_topics: list[str] = []
+        pub_week = conn.execute(
+            """
+            SELECT pd.service_date, dp.summary_json
+            FROM published_days pd
+            JOIN day_plans dp ON dp.service_date = pd.service_date AND dp.revision = pd.revision
+            WHERE pd.service_date >= ? AND pd.service_date < ?
+            ORDER BY pd.service_date DESC
+            """,
+            (week_ago, service_date),
+        ).fetchall()
+        for pw in pub_week:
+            try:
+                ps = json.loads(pw["summary_json"] or "{}")
+            except Exception:
+                ps = {}
+            es = ps.get("editorialSheet") or {}
+            df = str(es.get("dayFocus") or "").strip()
+            if df and df not in recent_topics:
+                recent_topics.append(df)
+
+        # Group L/P slots chronologically by the 8 continuous segments
+        grouped: list[tuple[str, str, list[dict[str, Any]]]] = []
+        for idx, ev in enumerate(events):
+            if ev["kind"] not in ("L", "P"):
+                continue
+            budget = json.loads(ev.get("budget_json") or "{}")
+            local_min = int(budget.get("localMinute", ((int(ev["start_sample"]) // SAMPLE_RATE_48K) // 60) % 1440))
+            seg = segment_for_minute(local_min)
+            seg_id = str(budget.get("segmentId") or seg["id"])
+            dp = str(budget.get("daypart") or ev.get("daypart") or seg["daypart"])
+
+            prev_m, next_m, pair_verified = _find_audible_neighbors(events, idx)
+            prev_t = tracks_by_id.get(prev_m["track_id"]) if prev_m and prev_m["track_id"] else None
+            next_t = tracks_by_id.get(next_m["track_id"]) if next_m and next_m["track_id"] else None
+            can_back = prev_m is not None and prev_t is not None
+            can_pre = next_m is not None and next_t is not None
+            safe_intro_ms = int(next_m["overlap_intro_ms"]) if (can_pre and next_m) else 0
+
+            slot_facts: list[dict[str, Any]] = []
+            seen_f: set[str] = set()
+            for m_ev, t_row in ((prev_m, prev_t), (next_m, next_t)):
+                if not m_ev or not t_row:
+                    continue
+                rec_id = m_ev.get("recording_version_id") or t_row["id"]
+                for sc in (rec_id, t_row.get("work_key") or "", album_scope_by_rec.get(rec_id, "")):
+                    if not sc:
+                        continue
+                    for fr in facts_by_scope.get(sc, []):
+                        if fr["fact_id"] not in seen_f:
+                            seen_f.add(fr["fact_id"])
+                            slot_facts.append(
+                                {
+                                    "factId": fr["fact_id"],
+                                    "scopeKind": fr["scope_kind"],
+                                    "fieldName": fr["field_name"],
+                                    "value": fr["value"],
+                                }
+                            )
+
+            slot_meta = {
+                "slotId": ev["event_id"],
+                "localMinute": local_min,
+                "daypart": dp,
+                "slotTier": str(budget.get("slotTier") or ("special" if ev.get("is_special") else "standard")),
+                "canBack": can_back,
+                "canPre": can_pre,
+                "pairVerified": pair_verified,
+                "safeIntroMs": safe_intro_ms,
+                "allowedFactIds": [f["factId"] for f in slot_facts],
+                "facts": slot_facts,
+            }
+            if not grouped or grouped[-1][0] != seg_id:
+                grouped.append((seg_id, dp, [slot_meta]))
+            else:
+                grouped[-1][2].append(slot_meta)
+
+        sections_input: list[dict[str, Any]] = []
+        sections_meta: list[dict[str, Any]] = []
+        for s_idx, (seg_id, dp, s_slots) in enumerate(grouped, start=1):
+            sec_id = f"S{s_idx}"
+            sec_facts: list[dict[str, Any]] = []
+            seen_sf: set[str] = set()
+            for sl in s_slots:
+                for f in sl["facts"]:
+                    if f["factId"] not in seen_sf:
+                        seen_sf.add(f["factId"])
+                        sec_facts.append(f)
+            has_pair = any(sl["pairVerified"] for sl in s_slots)
+            sections_input.append(
+                {
+                    "sectionId": sec_id,
+                    "segmentId": seg_id,
+                    "daypart": dp,
+                    "slotCount": len(s_slots),
+                    "hasPairVerified": has_pair,
+                    "availableFacts": sec_facts[:12],
+                }
+            )
+            sections_meta.append({"sectionId": sec_id, "segmentId": seg_id, "daypart": dp, "slots": s_slots})
+
+        sheet_input = {
+            "serviceDate": service_date,
+            "timezone": plan["timezone"],
+            "airedTail": aired_tail,
+            "recentTopics": recent_topics,
+            "sections": sections_input,
+        }
+        input_summary_hash = hashlib.sha256(
+            json.dumps(sheet_input, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+
+        # Decide which planner callable runs & whether it charges external API request counter
+        uses_external = (plan_provider_fn is not None) or (eff_cfg.provider == "deepseek")
+        if plan_provider_fn is not None:
+            planner_call = plan_provider_fn
+            source_name = getattr(plan_provider_fn, "__name__", "custom_planner")
+        elif eff_cfg.provider == "deepseek":
+            planner_call = lambda sp, up, fb: deepseek_http_call(eff_cfg, sp, up, fb)
+            source_name = f"deepseek:{eff_cfg.model}"
+        else:
+            planner_call = fixture_plan_day_provider
+            source_name = "fixture_plan_day"
+
+        eff_budget = max_requests if max_requests is not None else eff_cfg.max_requests
+        reqs_used = 0
+        validated_sheet: dict[str, Any] | None = None
+        degraded_reasons: list[str] = []
+
+        if not sections_input:
+            validated_sheet = {"dayFocus": "全天纯音乐播出", "sections": [], "thread": None}
+            sheet_status = "ready"
+        elif eff_budget <= 0:
+            degraded_reasons = ["request_budget_zero"]
+            validated_sheet = _build_degraded_editorial_sheet(sheet_input, degraded_reasons)
+            sheet_status = "degraded_fallback"
+            source_name = "degraded_fallback"
+        else:
+            try:
+                reqs_used += 1
+                raw, _ = planner_call(plan_prompt, sheet_input, None)
+                parsed, errs = validate_editorial_sheet(raw, sheet_input)
+                if parsed is None and reqs_used < eff_budget:
+                    reqs_used += 1
+                    raw2, _ = planner_call(plan_prompt, sheet_input, {"editorialSheet": errs})
+                    parsed, errs = validate_editorial_sheet(raw2, sheet_input)
+                if parsed is not None:
+                    validated_sheet = parsed
+                    sheet_status = "ready"
+                else:
+                    degraded_reasons = list(errs)
+                    validated_sheet = _build_degraded_editorial_sheet(sheet_input, degraded_reasons)
+                    sheet_status = "degraded_fallback"
+                    source_name = "degraded_fallback"
+            except Exception as exc:
+                degraded_reasons = [f"planner_exception:{exc}"]
+                validated_sheet = _build_degraded_editorial_sheet(sheet_input, degraded_reasons)
+                sheet_status = "degraded_fallback"
+                source_name = "degraded_fallback"
+
+        brief_by_slot = _map_editorial_sheet_to_slot_briefs(validated_sheet, sections_meta)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        sheet_record = {
+            "status": sheet_status,
+            "plannerVersion": PLANNER_VERSION,
+            "planPromptSha": plan_prompt_sha,
+            "planInputHash": plan["input_hash"],
+            "inputSummaryHash": input_summary_hash,
+            "provider": eff_cfg.provider,
+            "model": eff_cfg.model,
+            "source": source_name,
+            "degradedReason": degraded_reasons,
+            "dayFocus": validated_sheet["dayFocus"],
+            "sections": validated_sheet["sections"],
+            "thread": validated_sheet.get("thread"),
+            "airedTail": aired_tail,
+            "recentTopics": recent_topics,
+            "briefBySlot": brief_by_slot,
+            "frozenAt": now_iso,
+        }
+        summary_doc["editorialSheet"] = sheet_record
+        conn.execute(
+            "UPDATE day_plans SET summary_json = ?, updated_at = ? WHERE service_date = ? AND revision = ?",
+            (json.dumps(summary_doc, ensure_ascii=False), now_iso, service_date, revision),
+        )
+
+    return {
+        **sheet_record,
+        "cached": False,
+        "apiRequestsUsed": reqs_used,
+        "externalRequestsUsed": reqs_used if uses_external else 0,
+    }
 
 
 def _is_blocking_audible_event(ev: dict[str, Any]) -> bool:
@@ -679,20 +1424,26 @@ def generate_scripts_for_day_plan(
     batch_size: int = 6,
     max_requests: int | None = None,
     only_failed_slots: bool = False,
+    plan_provider_fn: ProviderCallable | None = None,
+    auto_editorial_sheet: bool = True,
 ) -> ScriptGenerationReport:
     """
-    Generate & validate time-aware radio scripts using Editorial v4 (system_v4):
-    - Batches strictly within a single daypart & <= 60-minute window (NEVER crosses dayparts).
-    - Computes true audible adjacency (exclusive B/L/P blocks neighbor music & facts; ambient bed does not).
-    - Resolves editorialBrief.requires before LLM calls (standaloneFallback or purpose=hold).
-    - Projects storyThread/memoryDelta into memory_note and replays chronologically across voiced & cached slots.
-    - Reads safeIntroMs strictly from frozen plan_events.overlap_intro_ms (NEVER tracks table).
-    - Persists per-line pause_after_ms into plan_lines for 48kHz mixer consumption.
+    Generate & validate time-aware radio scripts using Editorial v4 (plan_day_v4 + system_v4):
+    - Automatically ensures a frozen daily editorialSheet before scripting (shared by CLI & Worker).
+    - Batches strictly within a single daypart, <= 60-min window, AND splits at `requires`
+      dependency boundaries & voiced checkpoints (C3 #1 & #2).
+    - Traverses ALL events (voiced + pending) in single chronological broadcast order so future
+      voiced events NEVER leak memory back into earlier slots (C3 #2).
+    - Canonical batch cache key binds provider, model, generation config, BOTH prompt SHAs,
+      validator version, editorialSheet hash, exact prior state, facts, neighbors & budgets (C3 #3).
     - NEVER deletes already-voiced plan_lines or overwrites plan_events.budget_json on rerun!
     """
     init_db(db_path)
     cfg = load_deepseek_config()
     system_prompt = load_system_prompt_v4()
+    plan_prompt = load_plan_day_prompt_v4()
+    sys_prompt_sha = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:16]
+    plan_prompt_sha = hashlib.sha256(plan_prompt.encode("utf-8")).hexdigest()[:16]
     prompt_version = "system_v4"
 
     if provider_fn is None:
@@ -701,6 +1452,38 @@ def generate_scripts_for_day_plan(
         else:
             provider_fn = fixture_provider_call
 
+    # C3 #3: Refuse silently re-scripting an already frozen/published revision under a different model/provider
+    with db_session(db_path) as pre_conn:
+        pre_plan = pre_conn.execute(
+            "SELECT status, summary_json FROM day_plans WHERE service_date = ? AND revision = ?",
+            (service_date, revision),
+        ).fetchone()
+        if not pre_plan:
+            raise ValueError(f"DayPlan {service_date}/{revision} not found")
+        if pre_plan["status"] in ("frozen", "published", "ready", "validated"):
+            prev_rep = (json.loads(pre_plan["summary_json"] or "{}").get("editorialReport") or {})
+            prev_model = prev_rep.get("model")
+            prev_prov = prev_rep.get("provider")
+            if (prev_model and prev_model != cfg.model) or (prev_prov and prev_prov != cfg.provider):
+                raise FrozenModelMismatchError(
+                    f"Plan {service_date}/{revision} is {pre_plan['status']} with {prev_prov}/{prev_model}; "
+                    f"cannot switch to {cfg.provider}/{cfg.model} in-place — create a new revision instead"
+                )
+
+    eff_max_requests = max_requests if max_requests is not None else cfg.max_requests
+    sheet_ext_requests = 0
+    sheet_record: dict[str, Any] = {}
+    if auto_editorial_sheet:
+        sheet_record = ensure_editorial_sheet(
+            db_path,
+            service_date,
+            revision,
+            plan_provider_fn=plan_provider_fn,
+            max_requests=eff_max_requests,
+            cfg=cfg,
+        )
+        sheet_ext_requests = int(sheet_record.get("externalRequestsUsed") or 0)
+
     with db_session(db_path) as conn:
         plan = conn.execute(
             "SELECT * FROM day_plans WHERE service_date = ? AND revision = ?",
@@ -708,6 +1491,10 @@ def generate_scripts_for_day_plan(
         ).fetchone()
         if not plan:
             raise ValueError(f"DayPlan {service_date}/{revision} not found")
+
+        plan_summary_doc = json.loads(plan["summary_json"] or "{}")
+        frozen_sheet = plan_summary_doc.get("editorialSheet") if isinstance(plan_summary_doc.get("editorialSheet"), dict) else {}
+        brief_by_slot: dict[str, dict[str, Any]] = dict(frozen_sheet.get("briefBySlot") or {})
 
         events = [
             dict(r)
@@ -727,10 +1514,8 @@ def generate_scripts_for_day_plan(
                 (service_date, service_date),
             ).fetchall()
         ]
-        # Non-music station calendar facts allowed across slots
         station_calendar_fact_ids = [f["id"] for f in facts if f["category"] != "music"]
 
-        # Load scoped fact_records (M1) valid on service_date
         scoped_fact_rows = [
             dict(r)
             for r in conn.execute(
@@ -748,15 +1533,13 @@ def generate_scripts_for_day_plan(
             facts_by_scope.setdefault(fr["scope_id"], []).append(fr)
             fact_by_id[fr["fact_id"]] = fr
 
-        # Load locked/auto_matched album scopes per recording_version_id
         album_scope_by_rec: dict[str, str] = {}
         for em in conn.execute(
             "SELECT recording_version_id, album_id FROM external_matches WHERE state IN ('locked', 'auto_matched') AND album_id != ''"
         ).fetchall():
             album_scope_by_rec[em["recording_version_id"]] = f"album:ncm:{em['album_id']}"
 
-        # Identify events that already have voiced lines so reruns NEVER wipe them,
-        # and collect their chronological memories/openings for replay!
+        # Collect already-voiced lines by event_id (NEVER replayed upfront — replayed in chronological order!)
         voiced_lines_by_ev: dict[str, list[dict[str, Any]]] = {}
         for lr in conn.execute(
             """
@@ -769,45 +1552,33 @@ def generate_scripts_for_day_plan(
             voiced_lines_by_ev.setdefault(lr["event_id"], []).append(dict(lr))
         voiced_event_ids = set(voiced_lines_by_ev.keys())
 
-        # Seed avoidOpenings from recent past days' first lines
+        # Seed avoidOpenings ONLY from past PUBLISHED days (never drafts or future slots!)
         past_openings = [
             str(r["display_text"])[:10]
             for r in conn.execute(
                 """
-                SELECT display_text FROM plan_lines
-                WHERE service_date < ? AND seq = 1
-                ORDER BY service_date DESC, line_id DESC LIMIT 12
+                SELECT pl.display_text
+                FROM plan_lines pl
+                JOIN published_days pd ON pd.service_date = pl.service_date AND pd.revision = pl.revision
+                WHERE pl.service_date < ? AND pl.seq = 1
+                ORDER BY pl.service_date DESC, pl.line_id DESC LIMIT 12
                 """,
                 (service_date,),
             ).fetchall()
         ]
 
+        # Build unified chronological stream of ("voiced", ev) and ("pending", spec)
+        timeline_stream: list[tuple[str, dict[str, Any]]] = []
         slot_specs: list[dict[str, Any]] = []
         slot_music_links: dict[str, list[tuple[str, str, int]]] = {}
         skipped_voiced = 0
-        initial_approved_spoken: set[str] = set()
-        initial_memories: list[str] = []
-        initial_openings: list[str] = list(past_openings)
-        initial_images: list[str] = []
 
         for idx, ev in enumerate(events):
             if ev["kind"] not in ("L", "P"):
                 continue
             if ev["event_id"] in voiced_event_ids:
                 skipped_voiced += 1
-                initial_approved_spoken.add(ev["event_id"])
-                mn = str(ev.get("memory_note") or "").strip()
-                if mn:
-                    initial_memories.append(mn)
-                vlines = voiced_lines_by_ev.get(ev["event_id"], [])
-                if vlines:
-                    op = str(vlines[0].get("display_text") or "").strip()[:8]
-                    if op:
-                        initial_openings.append(op)
-                    full_v = "".join(str(x.get("display_text") or "") for x in vlines)
-                    for img_word in ("黄昏", "窗", "风", "茶杯", "钟表铺", "炉火"):
-                        if img_word in full_v:
-                            initial_images.append(img_word)
+                timeline_stream.append(("voiced", ev))
                 continue
 
             prev_m, next_m, pair_verified = _find_audible_neighbors(events, idx)
@@ -823,7 +1594,6 @@ def generate_scripts_for_day_plan(
                 links_for_slot.append((next_m["event_id"], "next", 1))
             slot_music_links[ev["event_id"]] = links_for_slot
 
-            # Read frozen budget_json (never overwritten by model direction)
             budget = json.loads(ev.get("budget_json") or "{}")
             local_minute = int(
                 budget.get("localMinute", ((int(ev["start_sample"]) // SAMPLE_RATE_48K) // 60) % 1440)
@@ -833,11 +1603,8 @@ def generate_scripts_for_day_plan(
             dp = str(budget.get("daypart") or ev.get("daypart") or daypart_for_minute(local_minute))
             ctx = DAYPART_ACTIVITY_CONTEXT.get(dp, DAYPART_ACTIVITY_CONTEXT["night"])
 
-            # STRICT: read safeIntroMs from frozen next_m.overlap_intro_ms, NEVER from tracks table!
             frozen_safe_intro_ms = int(next_m["overlap_intro_ms"]) if (can_pre and next_m) else 0
 
-            # STRICT M1-05: Bind music facts ONLY by exact recording_version_id / work_key / matched album scope
-            # NEVER match by shared artist substring across different tracks!
             bound_music_facts: list[dict[str, Any]] = []
             bound_fact_ids: list[str] = list(station_calendar_fact_ids)
             seen_fids: set[str] = set(bound_fact_ids)
@@ -869,7 +1636,6 @@ def generate_scripts_for_day_plan(
                                 }
                             )
 
-            # Fallback for legacy calendar_facts with category='music': match ONLY exact title (never artist!)
             exact_titles = {
                 str(t["title"]).strip().lower()
                 for t in (prev_t, next_t)
@@ -889,7 +1655,12 @@ def generate_scripts_for_day_plan(
                 f"{mf['fieldName']}: {mf['value']} ({mf['scopeKind']})" for mf in bound_music_facts
             ] + legacy_matched_details
 
-            raw_brief = dict(budget.get("editorialBrief") or {})
+            # Use explicit frozen budget_json.editorialBrief if present; otherwise use editorialSheet briefBySlot
+            sheet_brief = dict(brief_by_slot.get(ev["event_id"]) or {})
+            explicit_brief = dict(budget.get("editorialBrief") or {})
+            raw_brief = explicit_brief if explicit_brief else sheet_brief
+
+            # Rights can ONLY be narrowed, NEVER expanded beyond real audible neighbors & safety windows!
             eff_can_back = bool(can_back and raw_brief.get("canBack", True))
             eff_can_pre = bool(can_pre and raw_brief.get("canPre", True))
             eff_pair_verified = bool(pair_verified and raw_brief.get("pairVerified", pair_verified))
@@ -913,53 +1684,68 @@ def generate_scripts_for_day_plan(
             if raw_brief.get("standaloneFallback"):
                 editorial_brief["standaloneFallback"] = str(raw_brief["standaloneFallback"])
 
-            slot_specs.append(
-                {
-                    "slotId": ev["event_id"],
-                    "serviceDate": service_date,
-                    "timezone": plan["timezone"],
-                    "plannedLocalTime": planned_local_time,
-                    "localMinute": local_minute,
-                    "daypart": dp,
-                    "greetingAllowed": bool(budget.get("greetingAllowed", False)),
-                    "exactTimeAllowed": bool(budget.get("exactTimeAllowed", False)),
-                    "toleranceMs": int(budget.get("toleranceMs", 300_000)),
-                    "kind": ev["kind"],
-                    "storyBeat": ctx["storyBeat"],
-                    "activityBefore": ctx["activityBefore"],
-                    "location": ctx["location"],
-                    "visibleProps": list(ctx["visibleProps"]),
-                    "continuityState": {},
-                    "openThreads": [],
-                    "avoidOpenings": [],
-                    "recentlyUsedImages": [],
-                    "prevTrack": (
-                        {"id": prev_t["id"], "title": prev_t["title"], "artist": prev_t["artist"]}
-                        if prev_t
-                        else None
-                    ),
-                    "nextTrack": (
-                        {"id": next_t["id"], "title": next_t["title"], "artist": next_t["artist"]}
-                        if next_t
-                        else None
-                    ),
-                    "_prevEventId": prev_m["event_id"] if prev_m else None,
-                    "_prevRecId": (prev_m.get("recording_version_id") or prev_t["id"]) if (prev_m and prev_t) else None,
-                    "_nextEventId": next_m["event_id"] if next_m else None,
-                    "_nextRecId": (next_m.get("recording_version_id") or next_t["id"]) if (next_m and next_t) else None,
-                    "verifiedMusicDetails": matched_music_details,
-                    "verifiedMusicFacts": bound_music_facts,
-                    "safeIntroMs": frozen_safe_intro_ms,
-                    "allowedFactIds": bound_fact_ids,
-                    "editorialBrief": editorial_brief,
-                    "maxHan": int(budget.get("maxHan", 110)),
-                    "maxLines": int(budget.get("maxLines", 5)),
-                    "targetSpeechMs": int(budget.get("targetSpeechMs", 24_000)),
-                }
-            )
+            spec_obj = {
+                "slotId": ev["event_id"],
+                "serviceDate": service_date,
+                "timezone": plan["timezone"],
+                "plannedLocalTime": planned_local_time,
+                "localMinute": local_minute,
+                "daypart": dp,
+                "greetingAllowed": bool(budget.get("greetingAllowed", False)),
+                "exactTimeAllowed": bool(budget.get("exactTimeAllowed", False)),
+                "toleranceMs": int(budget.get("toleranceMs", 300_000)),
+                "kind": ev["kind"],
+                "storyBeat": ctx["storyBeat"],
+                "activityBefore": ctx["activityBefore"],
+                "location": ctx["location"],
+                "visibleProps": list(ctx["visibleProps"]),
+                "continuityState": {},
+                "openThreads": [],
+                "avoidOpenings": [],
+                "recentlyUsedImages": [],
+                "prevTrack": (
+                    {"id": prev_t["id"], "title": prev_t["title"], "artist": prev_t["artist"]}
+                    if prev_t
+                    else None
+                ),
+                "nextTrack": (
+                    {"id": next_t["id"], "title": next_t["title"], "artist": next_t["artist"]}
+                    if next_t
+                    else None
+                ),
+                "_prevEventId": prev_m["event_id"] if prev_m else None,
+                "_prevRecId": (prev_m.get("recording_version_id") or prev_t["id"]) if (prev_m and prev_t) else None,
+                "_nextEventId": next_m["event_id"] if next_m else None,
+                "_nextRecId": (next_m.get("recording_version_id") or next_t["id"]) if (next_m and next_t) else None,
+                "_promotedByBackfill": bool(budget.get("promotedByBackfill")),
+                "verifiedMusicDetails": matched_music_details,
+                "verifiedMusicFacts": bound_music_facts,
+                "safeIntroMs": frozen_safe_intro_ms,
+                "allowedFactIds": bound_fact_ids,
+                "editorialBrief": editorial_brief,
+                "maxHan": int(budget.get("maxHan", 110)),
+                "maxLines": int(budget.get("maxLines", 5)),
+                "targetSpeechMs": int(budget.get("targetSpeechMs", 24_000)),
+            }
+            slot_specs.append(spec_obj)
+            timeline_stream.append(("pending", spec_obj))
 
-        batches = _group_slots_without_crossing_daypart(slot_specs, max_batch_size=batch_size)
-        queue: list[list[dict[str, Any]]] = list(batches)
+        # Partition unified chronological stream into ("voiced", ev) checkpoints and ("batch", specs) units
+        # so pending batches NEVER cross a voiced checkpoint, daypart, 60-min window, or `requires` edge!
+        work_queue: list[tuple[str, Any]] = []
+        pending_buf: list[dict[str, Any]] = []
+        for item_kind, item_obj in timeline_stream:
+            if item_kind == "voiced":
+                if pending_buf:
+                    for b in _group_slots_without_crossing_daypart(pending_buf, max_batch_size=batch_size):
+                        work_queue.append(("batch", b))
+                    pending_buf = []
+                work_queue.append(("voiced", item_obj))
+            else:
+                pending_buf.append(item_obj)
+        if pending_buf:
+            for b in _group_slots_without_crossing_daypart(pending_buf, max_batch_size=batch_size):
+                work_queue.append(("batch", b))
 
         spoken_slots = 0
         voluntary_music_only = 0
@@ -967,23 +1753,39 @@ def generate_scripts_for_day_plan(
         degraded_reasons: dict[str, list[str]] = {}
         retried_slots = 0
         total_lines = 0
-        approved_spoken_slots: set[str] = set(initial_approved_spoken)
-        memories: list[str] = list(initial_memories)
-        previous_summary = "；".join(memories[-4:])
-        avoid_openings: list[str] = list(initial_openings)
-        recent_images: list[str] = list(initial_images)
+        approved_spoken_slots: set[str] = set()
+        memories: list[str] = []
+        previous_summary = ""
+        avoid_openings: list[str] = list(past_openings)
+        recent_images: list[str] = []
         resolved: dict[str, dict[str, Any]] = {}
+        effective_briefs: dict[str, dict[str, Any]] = {}
         batches_executed = 0
-        api_requests_count = 0
+        api_requests_count = sheet_ext_requests
         reused_cached_batches = 0
-        eff_max_requests = max_requests if max_requests is not None else cfg.max_requests
 
-        # Load persisted successful batch cache from day_plans.summary_json so retries/restarts NEVER re-pay!
-        plan_summary_doc = json.loads(plan["summary_json"] or "{}")
         batch_cache: dict[str, dict[str, dict[str, Any]]] = dict(plan_summary_doc.get("editorialBatchCache") or {})
         editorial_sheet_hash = hashlib.sha256(
-            json.dumps(plan_summary_doc.get("editorialSheet") or {}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            json.dumps(frozen_sheet, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:16]
+
+        def _replay_voiced_event(ev: dict[str, Any]) -> None:
+            nonlocal previous_summary
+            eid = ev["event_id"]
+            approved_spoken_slots.add(eid)
+            mn = str(ev.get("memory_note") or "").strip()
+            if mn:
+                memories.append(mn)
+            vlines = voiced_lines_by_ev.get(eid, [])
+            if vlines:
+                op = str(vlines[0].get("display_text") or "").strip()[:8]
+                if op:
+                    avoid_openings.append(op)
+                full_v = "".join(str(x.get("display_text") or "") for x in vlines)
+                for img_word in ("黄昏", "窗", "风", "茶杯", "钟表铺", "炉火"):
+                    if img_word in full_v:
+                        recent_images.append(img_word)
+            previous_summary = "；".join(memories[-4:])
 
         def _replay_slot_state(slot_id: str, out: dict[str, Any]) -> None:
             nonlocal previous_summary
@@ -1008,18 +1810,25 @@ def generate_scripts_for_day_plan(
                 or getattr(provider_fn, "__name__", None)
                 or cfg.provider
             )
-            sys_prompt_sha = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:16]
             canon = {
                 "promptVersion": prompt_version,
                 "systemPromptSha": sys_prompt_sha,
-                "validatorVersion": "v4.1",
+                "planPromptSha": plan_prompt_sha,
+                "validatorVersion": VALIDATOR_VERSION,
                 "provider": cfg.provider,
                 "providerFn": prov_name,
                 "model": cfg.model,
+                "generationConfig": {
+                    "thinking": "disabled",
+                    "response_format": "json_object",
+                    "max_tokens_per_slot": 420,
+                },
                 "planInputHash": plan["input_hash"],
                 "editorialSheetHash": editorial_sheet_hash,
                 "previousSummary": previous_summary,
                 "openThreads": memories[-3:],
+                "avoidOpenings": avoid_openings[-8:],
+                "recentlyUsedImages": recent_images[-6:],
                 "slots": [
                     {
                         "slotId": s["slotId"],
@@ -1027,8 +1836,18 @@ def generate_scripts_for_day_plan(
                         "localMinute": s["localMinute"],
                         "greetingAllowed": s["greetingAllowed"],
                         "exactTimeAllowed": s["exactTimeAllowed"],
-                        "prev": [s.get("_prevEventId"), s.get("_prevRecId")],
-                        "next": [s.get("_nextEventId"), s.get("_nextRecId")],
+                        "prev": [
+                            s.get("_prevEventId"),
+                            s.get("_prevRecId"),
+                            (s.get("prevTrack") or {}).get("title"),
+                            (s.get("prevTrack") or {}).get("artist"),
+                        ],
+                        "next": [
+                            s.get("_nextEventId"),
+                            s.get("_nextRecId"),
+                            (s.get("nextTrack") or {}).get("title"),
+                            (s.get("nextTrack") or {}).get("artist"),
+                        ],
                         "facts": s.get("allowedFactIds") or [],
                         "factVersions": [
                             [mf["factId"], mf.get("evidenceRef") or "", mf.get("value") or ""]
@@ -1050,13 +1869,20 @@ def generate_scripts_for_day_plan(
             )
             conn.commit()
 
-        while queue:
-            batch = queue.pop(0)
+        while work_queue:
+            w_kind, w_obj = work_queue.pop(0)
+            if w_kind == "voiced":
+                _replay_voiced_event(w_obj)
+                continue
+
+            batch = w_obj
             if not batch:
                 continue
 
             # Resolve editorialBrief.requires against chronologically approved spoken slots BEFORE cache/LLM
             resolved_batch = [_resolve_slot_dependencies(s, approved_spoken_slots) for s in batch]
+            for rs in resolved_batch:
+                effective_briefs[rs["slotId"]] = dict(rs.get("editorialBrief") or {})
 
             bkey = _batch_cache_key(resolved_batch)
             cached_batch = batch_cache.get(bkey)
@@ -1067,19 +1893,44 @@ def generate_scripts_for_day_plan(
                     _replay_slot_state(s["slotId"], resolved[s["slotId"]])
                 continue
 
+            # Partial cache hit during only_failed_slots: NEVER leak later cached slots into earlier uncached ones!
             if only_failed_slots and cached_batch:
-                rem_specs = [s for s in resolved_batch if s["slotId"] not in cached_batch]
-                for s in resolved_batch:
+                leading_cached: list[dict[str, Any]] = []
+                idx_first_uncached = 0
+                for idx_s, s in enumerate(resolved_batch):
                     if s["slotId"] in cached_batch:
-                        resolved[s["slotId"]] = cached_batch[s["slotId"]]
-                        _replay_slot_state(s["slotId"], resolved[s["slotId"]])
+                        leading_cached.append(s)
+                        idx_first_uncached = idx_s + 1
+                    else:
+                        break
+                for s in leading_cached:
+                    resolved[s["slotId"]] = cached_batch[s["slotId"]]
+                    _replay_slot_state(s["slotId"], resolved[s["slotId"]])
+                rem_specs = resolved_batch[idx_first_uncached:]
                 if not rem_specs:
                     reused_cached_batches += 1
                     continue
-                resolved_batch = rem_specs
+                resolved_batch = [
+                    s for s in rem_specs if s["slotId"] not in cached_batch
+                ]
+                # If trailing slots were cached, re-queue them AFTER the uncached prefix so order stays strict!
+                if len(resolved_batch) < len(rem_specs):
+                    first_miss_run: list[dict[str, Any]] = []
+                    rest_after: list[dict[str, Any]] = []
+                    in_miss = True
+                    for s in rem_specs:
+                        if in_miss and s["slotId"] not in cached_batch:
+                            first_miss_run.append(s)
+                        else:
+                            in_miss = False
+                            rest_after.append(s)
+                    if rest_after:
+                        work_queue.insert(0, ("batch", rest_after))
+                    resolved_batch = first_miss_run
 
             if batches_executed >= cfg.max_batches or api_requests_count >= eff_max_requests:
-                for rem_batch in [resolved_batch] + queue:
+                remaining_batches = [resolved_batch] + [obj for k, obj in work_queue if k == "batch"]
+                for rem_batch in remaining_batches:
                     for s in rem_batch:
                         if s["slotId"] in resolved:
                             continue
@@ -1107,7 +1958,7 @@ def generate_scripts_for_day_plan(
                 break
             batches_executed += 1
 
-            # Inject up-to-date continuity, openThreads, avoidOpenings, recentlyUsedImages per slot
+            # Inject up-to-date chronological continuity per slot
             enriched_batch = []
             for spec in resolved_batch:
                 s_copy = {k: v for k, v in spec.items() if not k.startswith("_")}
@@ -1117,7 +1968,6 @@ def generate_scripts_for_day_plan(
                 s_copy["continuityState"] = {"previousSummary": previous_summary}
                 enriched_batch.append(s_copy)
 
-            # NEVER broadcast all musicFacts at top level — each slot carries ONLY its own bound verifiedMusicFacts!
             payload = {
                 "serviceDate": service_date,
                 "timezone": plan["timezone"],
@@ -1131,10 +1981,10 @@ def generate_scripts_for_day_plan(
 
             api_requests_count += 1
             raw, finish_reason = provider_fn(system_prompt, payload, None)
-            if finish_reason == "length" and len(enriched_batch) > 1:
-                mid = len(enriched_batch) // 2
-                queue.insert(0, enriched_batch[mid:])
-                queue.insert(0, enriched_batch[:mid])
+            if finish_reason == "length" and len(resolved_batch) > 1:
+                mid = len(resolved_batch) // 2
+                work_queue.insert(0, ("batch", resolved_batch[mid:]))
+                work_queue.insert(0, ("batch", resolved_batch[:mid]))
                 continue
 
             valid_map, err_map = validate_batch_response(raw, enriched_batch)
@@ -1173,7 +2023,6 @@ def generate_scripts_for_day_plan(
                             "memory": "",
                         }
 
-            # Persist validated slots from this batch immediately so a later crash/exception never re-pays them!
             batch_valid_only = {
                 s["slotId"]: resolved[s["slotId"]]
                 for s in enriched_batch
@@ -1188,14 +2037,56 @@ def generate_scripts_for_day_plan(
             for s in enriched_batch:
                 _replay_slot_state(s["slotId"], resolved[s["slotId"]])
 
-        # Persist ONLY newly generated (non-voiced) events; NEVER delete already-voiced lines or budget_json!
+        # Persist ONLY newly generated (non-voiced) events & compute C4 editorialMetrics
+        purpose_dist: dict[str, int] = {}
+        unannounced_count = 0
+        opening_seen: set[str] = set()
+        duplicate_openings = 0
+        backfilled_slots = 0
+        thread_stats = {
+            "threadId": (frozen_sheet.get("thread") or {}).get("threadId") if isinstance(frozen_sheet.get("thread"), dict) else None,
+            "totalBeats": 0,
+            "succeededBeats": 0,
+            "fallbackBeats": 0,
+            "heldBeats": 0,
+        }
+
         for spec in slot_specs:
             sid = spec["slotId"]
             out = resolved[sid]
             lines = out.get("lines") or []
             out_dir = out.get("direction") or {}
+            orig_brief = spec.get("editorialBrief") or {}
+            eff_brief = effective_briefs.get(sid) or orig_brief
+
+            p_key = str(eff_brief.get("purpose") or "daily")
+            purpose_dist[p_key] = purpose_dist.get(p_key, 0) + 1
+            if spec.get("_promotedByBackfill"):
+                backfilled_slots += 1
+            if orig_brief.get("threadId"):
+                thread_stats["totalBeats"] += 1
+                if eff_brief.get("threadId") and out.get("decision") == "speak" and lines:
+                    thread_stats["succeededBeats"] += 1
+                elif eff_brief.get("purpose") == "hold":
+                    thread_stats["heldBeats"] += 1
+                elif out.get("decision") == "speak" and lines:
+                    thread_stats["fallbackBeats"] += 1
+
             if out["decision"] == "speak" and lines:
                 spoken_slots += 1
+                full_disp = "".join(str(ln.get("displayText") or "") for ln in lines)
+                op_key = str(lines[0].get("displayText") or "").strip()[:6]
+                if op_key:
+                    if op_key in opening_seen:
+                        duplicate_openings += 1
+                    opening_seen.add(op_key)
+                titles_to_check = [
+                    str((spec.get(k) or {}).get("title") or "").strip()
+                    for k in ("prevTrack", "nextTrack")
+                    if (spec.get(k) or {}).get("title")
+                ]
+                if not any(t and t in full_disp for t in titles_to_check):
+                    unannounced_count += 1
             elif out["decision"] == "music_only" and not out_dir.get("validationFailed") and not out_dir.get("degradedFallback"):
                 voluntary_music_only += 1
 
@@ -1301,7 +2192,6 @@ def generate_scripts_for_day_plan(
         now_iso = datetime.now(timezone.utc).isoformat()
         readiness = assess_script_readiness(conn, service_date, revision)
         total_attempted = len(slot_specs)
-        # G2 Fail-closed production gate: ANY unresolved invalid/missing slot enters script_failed!
         exceeded_failure_gate = (degraded > 0) or (not readiness["ok"])
         next_plan_status = "script_failed" if exceeded_failure_gate else "scripted"
         existing_summary = dict(plan_summary_doc)
@@ -1309,6 +2199,11 @@ def generate_scripts_for_day_plan(
             "provider": cfg.provider,
             "model": cfg.model,
             "promptVersion": prompt_version,
+            "systemPromptSha": sys_prompt_sha,
+            "planPromptSha": plan_prompt_sha,
+            "validatorVersion": VALIDATOR_VERSION,
+            "editorialSheetStatus": frozen_sheet.get("status"),
+            "editorialSheetSource": frozen_sheet.get("source"),
             "totalSlots": total_attempted,
             "spokenSlots": spoken_slots,
             "voluntaryMusicOnly": voluntary_music_only,
@@ -1316,11 +2211,21 @@ def generate_scripts_for_day_plan(
             "retriedSlots": retried_slots,
             "batchesExecuted": batches_executed,
             "apiRequestsCount": api_requests_count,
+            "sheetRequestsCount": int(sheet_record.get("apiRequestsUsed") or 0),
             "maxRequestsBudget": eff_max_requests,
             "reusedCachedBatches": reused_cached_batches,
             "blockedByFailureGate": exceeded_failure_gate,
             "failureReasons": degraded_reasons,
             "readiness": readiness,
+            "editorialMetrics": {
+                "purposeDistribution": purpose_dist,
+                "unannouncedTrackRatio": round(unannounced_count / max(1, spoken_slots), 3),
+                "voluntaryMusicOnly": voluntary_music_only,
+                "rejectedSlots": degraded,
+                "backfilledSlots": backfilled_slots,
+                "duplicateOpeningCount": duplicate_openings,
+                "storyThreadStats": thread_stats,
+            },
             "updatedAt": now_iso,
         }
         conn.execute(
@@ -1507,6 +2412,7 @@ def retry_failed_slots(
             "SELECT event_id, budget_json FROM plan_events WHERE service_date = ? AND revision = ? AND kind IN ('L', 'P') ORDER BY seq ASC",
             (service_date, revision),
         ).fetchall()
+        sheet_briefs = (summary_doc.get("editorialSheet") or {}).get("briefBySlot") or {}
         affected = set(failed_ids)
         changed = True
         while changed:
@@ -1516,7 +2422,8 @@ def retry_failed_slots(
                 if eid in affected:
                     continue
                 b = json.loads(r["budget_json"] or "{}")
-                reqs = set((b.get("editorialBrief") or {}).get("requires") or [])
+                merged_brief = {**(sheet_briefs.get(eid) or {}), **(b.get("editorialBrief") or {})}
+                reqs = set(merged_brief.get("requires") or [])
                 if reqs & affected:
                     affected.add(eid)
                     changed = True

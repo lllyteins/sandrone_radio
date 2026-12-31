@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from .config import RadioConfig, load_config
 from .db import connect_db, init_db
 from .calendar_facts import seed_offline_calendar_facts
-from .deepseek_editor import generate_scripts_for_day_plan
+from .deepseek_editor import ensure_editorial_sheet, generate_scripts_for_day_plan
 from .jobs import LeaseLostError, LeaseRenewer, acquire_or_reuse_job, complete_job, fail_job, heartbeat_job
 from .pools import add_all_playable_tracks_to_pool
 from .production_mixer import (
@@ -250,6 +250,7 @@ def worker_tick(
         if not job.already_completed:
             try:
                 with LeaseRenewer(config.db_path, job, lease_seconds=300, interval_sec=30.0, on_heartbeat=_touch_heartbeat) as renewer:
+                    sheet = ensure_editorial_sheet(config.db_path, tomorrow, target_rev)
                     rep = generate_scripts_for_day_plan(config.db_path, tomorrow, target_rev)
                     if renewer.lease_lost_error is not None:
                         raise renewer.lease_lost_error
@@ -263,9 +264,14 @@ def worker_tick(
                     complete_job(
                         config.db_path,
                         job,
-                        {"lines": rep.total_lines, "apiRequests": rep.api_requests_count},
+                        {
+                            "lines": rep.total_lines,
+                            "apiRequests": rep.api_requests_count,
+                            "editorialSheetStatus": sheet.get("status"),
+                            "editorialSheetSource": sheet.get("source"),
+                        },
                     )
-                    actions.append(f"scripted:{tomorrow}/{target_rev}")
+                    actions.append(f"scripted:{tomorrow}/{target_rev}:sheet={sheet.get('status')}")
             except LeaseLostError as exc:
                 actions.append(f"script_lease_lost:{exc}")
                 return {
