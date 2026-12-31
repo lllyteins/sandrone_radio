@@ -152,3 +152,17 @@ docker compose exec radio-worker python -m server.cli status
   # 人工核对 candidates 列表后再加 --confirm 执行删除
   docker compose exec radio-worker python -m server.cli cleanup --confirm
   ```
+
+---
+
+## 6. Issue #2 新增配置开关、向后兼容与故障恢复（A–G）
+
+- **默认开启的能力与安全降级**：
+  - **首屏零旧草稿 SVG（A）**：生产构建默认彻底不渲染 `.stage-svg`；仅用于开发调试时通过 URL `?debugSvg=1` 开启。
+  - **8 区间节奏调度（B）**：默认启用 `RhythmConfig`（全天预算硬上限 `2400s`，按未来区间保底防早间透支）；所有参数编入 `day_plans.input_hash`，老冻结版保持不可变。
+  - **每日策划单（C）**：Worker 与 CLI 在填词前自动执行 `ensure_editorial_sheet`，复用 `day_plans.summary_json["editorialSheet"]`（同输入零重复计费）；策划接口异常时自动记录 `degradedReason` 并退回无故事线的核实听点模式。
+  - **48 kHz 剪辑式混音与底乐（D/E）**：缺 `requestedOverlapMs` 或 `transition=clean` 一律严格按 `0` 处理；缺获准底乐时退回 `dry` 并记录 `no_approved_bed`（稿件承诺配乐在播时阻断）；`room_tone` 补时默认上限 `2000 ms`，严禁违背时段/冷却复播补时。旧 manifest 缺 `audioStartMs`/`mixWindows` 时前端自动退回单轨显示。
+  - **Han960 批量配音（F）**：默认仍保留 `RADIO_TTS_PROVIDER=qwen-1.7b` 兼容；切换生产日批须显式配置 `RADIO_TTS_PROVIDER=han960-w8` 及 `RADIO_TTS_PROFILE=<主人私有路径>`（未配置或未知 provider 立即报错，不静默回退）。
+- **失败恢复与原子回滚（G）**：
+  - 编剧出现任何未过检槽时计划进入 `script_failed`（阻断 TTS 导出与预检），通过 `python -m server.cli retry-failed-slots --date <D> --rev <R>` 仅重跑受影响槽及下游依赖（保留已配音与已缓存健康槽）。
+  - 发布回滚执行 `rollback_service_date(..., expected_current_revision=..., target_revision=...)`：先在写事务外校验目标成品与全部声线本地审批（阻断回滚到已撤销声线），再在短事务内以 CAS 原子切换指针并按成音 `manifest.events` 同步播放历史。
