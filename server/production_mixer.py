@@ -1,18 +1,27 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
+import struct
 import subprocess
 import time
 import uuid
+from array import array
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import numpy as _np  # optional fast path; stdlib array('f') fallback always works
+except Exception:  # pragma: no cover
+    _np = None
+
 from .config import RadioConfig
 from .db import connect_db, db_session, init_db
+from .deepseek_editor import find_audible_neighbors, is_parallel_ambient_b_event
 from .mixer import build_demo_90s_broadcast
 from .scanner import measure_loudness, probe_audio, sha256_file
 from .scheduler import SAMPLE_RATE_48K, compute_service_day_bounds
@@ -131,46 +140,1057 @@ def _resolve_b_asset_path(config: RadioConfig, direction: dict[str, Any]) -> Pat
     return None
 
 
-def _mix_pcm_s16le_overlap(voice_tail: bytes, music_head: bytes, duck_gain: float = 0.2512) -> bytes:
-    """Mix 48kHz stereo s16le voice tail with ducked music intro (sample #0 preserved)."""
-    from array import array
-
-    v = array("h")
-    m = array("h")
-    v.frombytes(voice_tail)
-    m.frombytes(music_head)
-    n = min(len(v), len(m))
-    out = array("h", [0] * n)
-    for i in range(n):
-        val = int(v[i] + m[i] * duck_gain)
-        if val > 32767:
-            val = 32767
-        elif val < -32768:
-            val = -32768
-        out[i] = val
-    return out.tobytes()
+def _db_to_gain(db: float) -> float:
+    return float(10.0 ** (db / 20.0))
 
 
-def _apply_s_curve_gain_s16le(pcm: bytes, start_gain: float = 0.2512, end_gain: float = 1.0) -> bytes:
-    """Smoothly raise 48kHz stereo s16le gain from duck_gain back to 1.0 via S-curve."""
-    from array import array
+def _eval_envelope_segment(
+    knots: list[dict[str, Any]],
+    c0: int,
+    c1: int,
+) -> Any:
+    """
+    Evaluate piecewise-continuous C1 S-curve gain envelope over [c0, c1).
+    Returns numpy float32 array (frames,) if numpy is available, else array('f').
+    """
+    n = c1 - c0
+    if not knots:
+        return _np.ones(n, dtype=_np.float32) if _np is not None else array("f", [1.0] * n)
 
-    arr = array("h")
-    arr.frombytes(pcm)
-    frames = len(arr) // 2
-    if frames <= 0:
-        return pcm
-    inv = 1.0 / max(1, frames - 1)
-    span = end_gain - start_gain
-    for f in range(frames):
-        t = f * inv
-        g = start_gain + span * (t * t * (3.0 - 2.0 * t))
-        idx = f * 2
-        lv = int(arr[idx] * g)
-        rv = int(arr[idx + 1] * g)
-        arr[idx] = 32767 if lv > 32767 else (-32768 if lv < -32768 else lv)
-        arr[idx + 1] = 32767 if rv > 32767 else (-32768 if rv < -32768 else rv)
-    return arr.tobytes()
+    if _np is not None:
+        idx = _np.arange(c0, c1, dtype=_np.float64)
+        out = _np.empty(n, dtype=_np.float64)
+        k0_s = float(knots[0]["sample"])
+        k0_g = float(knots[0]["gain"])
+        kl_s = float(knots[-1]["sample"])
+        kl_g = float(knots[-1]["gain"])
+        out[idx <= k0_s] = k0_g
+        out[idx >= kl_s] = kl_g
+        for i in range(len(knots) - 1):
+            a_s = float(knots[i]["sample"])
+            b_s = float(knots[i + 1]["sample"])
+            a_g = float(knots[i]["gain"])
+            b_g = float(knots[i + 1]["gain"])
+            if b_s <= c0 or a_s >= c1 or b_s <= a_s:
+                continue
+            mask = (idx >= a_s) & (idx <= b_s)
+            if not _np.any(mask):
+                continue
+            if abs(b_g - a_g) < 1e-7:
+                out[mask] = a_g
+            else:
+                t = (idx[mask] - a_s) / (b_s - a_s)
+                if knots[i + 1].get("curve", "scurve") == "linear":
+                    s = t
+                else:
+                    s = t * t * (3.0 - 2.0 * t)
+                out[mask] = a_g + (b_g - a_g) * s
+        return out.astype(_np.float32)
+
+    out_arr = array("f", [1.0] * n)
+    k0_s = int(knots[0]["sample"])
+    k0_g = float(knots[0]["gain"])
+    kl_s = int(knots[-1]["sample"])
+    kl_g = float(knots[-1]["gain"])
+    for off in range(n):
+        pos = c0 + off
+        if pos <= k0_s:
+            out_arr[off] = k0_g
+            continue
+        if pos >= kl_s:
+            out_arr[off] = kl_g
+            continue
+        g_val = kl_g
+        for i in range(len(knots) - 1):
+            a_s = int(knots[i]["sample"])
+            b_s = int(knots[i + 1]["sample"])
+            if a_s <= pos <= b_s:
+                a_g = float(knots[i]["gain"])
+                b_g = float(knots[i + 1]["gain"])
+                if b_s <= a_s or abs(b_g - a_g) < 1e-7:
+                    g_val = a_g
+                else:
+                    t = (pos - a_s) / float(b_s - a_s)
+                    s = t if knots[i + 1].get("curve", "scurve") == "linear" else (t * t * (3.0 - 2.0 * t))
+                    g_val = a_g + (b_g - a_g) * s
+                break
+        out_arr[off] = g_val
+    return out_arr
+
+
+def _decode_full_pcm_f32le_48k_stereo(path: Path) -> bytes:
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-ar",
+        str(SAMPLE_RATE_48K),
+        "-ac",
+        "2",
+        "-f",
+        "f32le",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0 or len(res.stdout) < 8:
+        raise RuntimeError(f"FFmpeg f32le decode failed for {path}: {res.stderr.decode('utf-8', 'ignore')[:200]}")
+    return res.stdout
+
+
+class _ClipStreamReader:
+    """
+    Memory-bounded 48kHz stereo float32 clip reader:
+    - Non-looping clips stream lazily via FFmpeg f32le stdout pipe (constant RAM even for 24h days!).
+    - Looping clips (music bed / ambient room tone) decode once and render exact crossfaded loop phase
+      seamlessly across arbitrary chunk boundaries (zero clicks at loop wrap or chunk edges).
+    """
+
+    def __init__(self, clip: dict[str, Any]) -> None:
+        self.clip = clip
+        self.path = Path(clip["sourcePath"])
+        self.loop = bool(clip.get("loop"))
+        self.source_in = int(clip.get("sourceInSample") or 0)
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._eof = False
+        self._loop_buf: Any = None  # numpy (N, 2) float32 or array('f')
+        self._loop_len = 0
+        self._loop_start = 0
+        self._loop_end = 0
+        self._xfade = 0
+        self._pos = 0  # frames emitted since clip startSample
+
+    def _ensure_open(self) -> None:
+        if self.loop:
+            if self._loop_buf is None:
+                raw = _decode_full_pcm_f32le_48k_stereo(self.path)
+                if _np is not None:
+                    arr = _np.frombuffer(raw, dtype=_np.float32).reshape(-1, 2)
+                    self._loop_buf = arr
+                    self._loop_len = int(arr.shape[0])
+                else:
+                    arr = array("f")
+                    arr.frombytes(raw)
+                    self._loop_buf = arr
+                    self._loop_len = len(arr) // 2
+                if self._loop_len <= 0:
+                    raise RuntimeError(f"Looping clip decoded to 0 frames: {self.path}")
+                ls = max(0, min(self._loop_len - 1, int(self.clip.get("loopStartSample") or 0)))
+                le = int(self.clip.get("loopEndSample") or 0)
+                le = self._loop_len if le <= ls else min(self._loop_len, le)
+                self._loop_start = ls
+                self._loop_end = le
+                span = max(1, le - ls)
+                req_xf = max(0, int(self.clip.get("crossfadeSamples") or 0))
+                self._xfade = min(req_xf, span // 4)
+            return
+
+        if self._proc is None and not self._eof:
+            cmd = [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(self.path),
+                "-map",
+                "0:a:0",
+                "-ar",
+                str(SAMPLE_RATE_48K),
+                "-ac",
+                "2",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ]
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if self.source_in > 0 and self._proc.stdout is not None:
+                skip_bytes = self.source_in * 8
+                while skip_bytes > 0:
+                    got = self._proc.stdout.read(min(skip_bytes, 65536))
+                    if not got:
+                        break
+                    skip_bytes -= len(got)
+
+    def read_frames(self, count: int) -> Any:
+        self._ensure_open()
+        if self.loop:
+            return self._read_loop_frames(count)
+        assert self._proc is not None and self._proc.stdout is not None
+        need_bytes = count * 8
+        buf = bytearray()
+        while len(buf) < need_bytes:
+            chunk = self._proc.stdout.read(need_bytes - len(buf))
+            if not chunk:
+                self._eof = True
+                break
+            buf.extend(chunk)
+        if len(buf) < need_bytes:
+            buf.extend(bytes(need_bytes - len(buf)))
+        self._pos += count
+        if _np is not None:
+            return _np.frombuffer(bytes(buf), dtype=_np.float32).reshape(count, 2)
+        out = array("f")
+        out.frombytes(bytes(buf))
+        return out
+
+    def _read_loop_frames(self, count: int) -> Any:
+        """Seamless crossfaded loop synthesis across [loop_start, loop_end)."""
+        ls = self._loop_start
+        le = self._loop_end
+        xf = self._xfade
+        span = max(1, le - ls)
+        eff_cycle = max(1, span - xf)
+
+        if _np is not None:
+            out = _np.empty((count, 2), dtype=_np.float32)
+            pos_vec = _np.arange(self._pos, self._pos + count, dtype=_np.int64) + self.source_in
+            if xf <= 0 or span <= 2:
+                idx = ls + (pos_vec % span)
+                out[:] = self._loop_buf[idx]
+            else:
+                cycle_pos = pos_vec % eff_cycle
+                first_cycle = pos_vec < eff_cycle
+                idx_main = ls + cycle_pos
+                out[:] = self._loop_buf[idx_main]
+                # Crossfade tail of previous cycle (le - xf .. le) into head of new cycle (ls .. ls + xf)
+                in_xf = (~first_cycle) & (cycle_pos < xf)
+                if _np.any(in_xf):
+                    t = (cycle_pos[in_xf].astype(_np.float32) / float(xf)) * (math.pi * 0.5)
+                    w_in = _np.sin(t)[:, None]
+                    w_out = _np.cos(t)[:, None]
+                    tail_idx = (le - xf) + cycle_pos[in_xf]
+                    out[in_xf] = self._loop_buf[idx_main[in_xf]] * w_in + self._loop_buf[tail_idx] * w_out
+            self._pos += count
+            return out
+
+        out = array("f", [0.0] * (count * 2))
+        buf = self._loop_buf
+        for i in range(count):
+            p = self._pos + i + self.source_in
+            if xf <= 0 or span <= 2:
+                src_i = ls + (p % span)
+                out[i * 2] = buf[src_i * 2]
+                out[i * 2 + 1] = buf[src_i * 2 + 1]
+            else:
+                cp = p % eff_cycle
+                src_i = ls + cp
+                if p >= eff_cycle and cp < xf:
+                    ang = (cp / float(xf)) * (math.pi * 0.5)
+                    wi = math.sin(ang)
+                    wo = math.cos(ang)
+                    ti = (le - xf) + cp
+                    out[i * 2] = buf[src_i * 2] * wi + buf[ti * 2] * wo
+                    out[i * 2 + 1] = buf[src_i * 2 + 1] * wi + buf[ti * 2 + 1] * wo
+                else:
+                    out[i * 2] = buf[src_i * 2]
+                    out[i * 2 + 1] = buf[src_i * 2 + 1]
+        self._pos += count
+        return out
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdout:
+                    self._proc.stdout.close()
+                if self._proc.stderr:
+                    self._proc.stderr.close()
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+
+def _stream_compiled_clips_to_ffmpeg(
+    clips: list[dict[str, Any]],
+    total_samples: int,
+    ffmpeg_stdin: Any,
+    chunk_frames: int = SAMPLE_RATE_48K,
+) -> None:
+    """
+    D4 Chunked float32 clip accumulator:
+    Streams active clips over [0, total_samples) in chunk_frames windows (48k = 1s = 384 KB RAM),
+    evaluates continuous S-curve gain envelopes across chunk edges, applies soft peak limiting
+    in float32 (preventing s16 pre-clipping), and pipes s16le to FFmpeg.
+    """
+    ordered = sorted(clips, key=lambda c: (int(c["startSample"]), int(c["endSample"])))
+    readers: dict[str, _ClipStreamReader] = {}
+    try:
+        cursor = 0
+        while cursor < total_samples:
+            c0 = cursor
+            c1 = min(total_samples, cursor + chunk_frames)
+            n = c1 - c0
+
+            if _np is not None:
+                acc = _np.zeros((n, 2), dtype=_np.float32)
+            else:
+                acc = array("f", [0.0] * (n * 2))
+
+            for clip in ordered:
+                cs = int(clip["startSample"])
+                ce = int(clip["endSample"])
+                cid = clip["clipId"]
+                if ce <= c0:
+                    if cid in readers:
+                        readers.pop(cid).close()
+                    continue
+                if cs >= c1:
+                    break
+
+                ov0 = max(c0, cs)
+                ov1 = min(c1, ce)
+                ov_n = ov1 - ov0
+                if ov_n <= 0:
+                    continue
+
+                reader = readers.get(cid)
+                if reader is None:
+                    reader = _ClipStreamReader(clip)
+                    readers[cid] = reader
+                pcm = reader.read_frames(ov_n)
+                env = _eval_envelope_segment(clip.get("gainEnvelope") or [], ov0, ov1)
+
+                dst_off = ov0 - c0
+                if _np is not None:
+                    acc[dst_off : dst_off + ov_n] += pcm * env[:, None]
+                else:
+                    for i in range(ov_n):
+                        g = env[i]
+                        di = (dst_off + i) * 2
+                        acc[di] += pcm[i * 2] * g
+                        acc[di + 1] += pcm[i * 2 + 1] * g
+
+                if ov1 >= ce and cid in readers:
+                    readers.pop(cid).close()
+
+            # Soft peak limiter in float32 (threshold 0.95, ceiling < 0.99) -> s16le
+            if _np is not None:
+                abs_a = _np.abs(acc)
+                over = abs_a > 0.95
+                if _np.any(over):
+                    acc[over] = _np.sign(acc[over]) * (0.95 + 0.04 * _np.tanh((abs_a[over] - 0.95) / 0.04))
+                pcm_s16 = _np.clip(_np.rint(acc * 32767.0), -32768, 32767).astype("<i2")
+                ffmpeg_stdin.write(pcm_s16.tobytes())
+            else:
+                out_h = array("h", [0] * (n * 2))
+                for i in range(n * 2):
+                    v = acc[i]
+                    av = abs(v)
+                    if av > 0.95:
+                        v = math.copysign(0.95 + 0.04 * math.tanh((av - 0.95) / 0.04), v)
+                    iv = int(round(v * 32767.0))
+                    out_h[i] = 32767 if iv > 32767 else (-32768 if iv < -32768 else iv)
+                ffmpeg_stdin.write(out_h.tobytes())
+
+            cursor = c1
+    finally:
+        for r in readers.values():
+            r.close()
+
+
+def _resolve_approved_bed(
+    conn_beds: list[dict[str, Any]],
+    config: RadioConfig,
+    direction: dict[str, Any],
+    daypart: str,
+) -> tuple[dict[str, Any] | None, Path | None, str | None]:
+    """Resolve an approved, non-vocal instrumental music bed and verify file + content_hash."""
+    req_bed_id = str(direction.get("bedId") or "").strip()
+    candidates = [b for b in conn_beds if int(b.get("approved") or 0) == 1 and int(b.get("is_vocal") or 0) == 0]
+    if req_bed_id:
+        candidates = [b for b in candidates if b["bed_id"] == req_bed_id]
+        if not candidates:
+            return None, None, f"bed_not_approved_or_missing:{req_bed_id}"
+    else:
+        candidates = [
+            b
+            for b in candidates
+            if not b.get("allowed_dayparts") or daypart in b.get("allowed_dayparts", [])
+        ]
+        if not candidates:
+            return None, None, "no_approved_bed"
+
+    for b in candidates:
+        rel = str(b["rel_path"])
+        p = Path(rel)
+        resolved = p if p.is_absolute() else None
+        if resolved is None:
+            for root in (config.resolved_assets_dir, config.state_dir, config.music_dir):
+                cand_p = root / rel
+                if cand_p.is_file():
+                    resolved = cand_p
+                    break
+        if resolved is None or not resolved.is_file():
+            continue
+        if b.get("content_hash") and sha256_file(resolved) != b["content_hash"]:
+            continue
+        return b, resolved, None
+    return None, None, "bed_file_missing_or_hash_mismatch"
+
+
+def _measure_pcm_samples_48k(path: Path) -> int:
+    """Measure exact decoded 48kHz stereo sample count for a short WAV/voice asset."""
+    return len(_decode_full_pcm_s16le_48k_stereo(path)) // 4
+
+
+def compile_timeline_clips(
+    *,
+    config: RadioConfig,
+    events: list[dict[str, Any]],
+    tracks_by_id: dict[str, dict[str, Any]],
+    lines_by_event: dict[str, list[dict[str, Any]]],
+    approved_beds: list[dict[str, Any]],
+    music_root: Path,
+) -> dict[str, Any]:
+    """
+    D3 / E2 Single-Source 48kHz Integer-Sample Timeline Compiler.
+    Compiles active events into exact integer 48kHz `clips[]`, `manifestEvents[]`, `cues[]`,
+    `mixWindows[]`, `mixDecisions[]`, and `voiceDependencies[]` BEFORE any encoding happens!
+    Supports:
+      - dry: intentional dry voice (0 music overlap)
+      - intro: next track enters at voiceEnd - x (sample #0 preserved, continuous into foreground)
+      - outro: host enters at prevMusicEnd - x over verified safe outro (prev music never truncated)
+      - bed: continuous approved instrumental music bed held steady across speech & inter-line pauses
+      - parallel ambient B: overlays without advancing main cursor or breaking adjacency
+      - exclusive B (stinger / timeAnnouncement / exclusive / tail / legacy {}): advances cursor & breaks adjacency
+    """
+    def _line_pause_samples(line_row: dict[str, Any], is_last: bool) -> int:
+        if is_last:
+            return 0
+        raw_pms = line_row.get("pause_after_ms")
+        pms = 320 if raw_pms is None else max(0, min(10000, int(raw_pms)))
+        return (pms * SAMPLE_RATE_48K) // 1000
+
+    # Step 1: Remove empty music_only L/P slots before adjacency resolution (D3 #3)
+    active_events: list[dict[str, Any]] = []
+    mix_decisions: list[dict[str, Any]] = []
+    for ev in events:
+        if ev["kind"] in ("L", "P"):
+            ev_lines = lines_by_event.get(ev["event_id"], [])
+            if not ev_lines:
+                mix_decisions.append(
+                    {
+                        "eventId": ev["event_id"],
+                        "kind": ev["kind"],
+                        "action": "omitted_music_only_no_silence_hole",
+                        "requestedMode": "music_only",
+                        "appliedMode": "music_only",
+                        "requestedMs": 0,
+                        "effectiveMs": 0,
+                        "sourceVersion": None,
+                        "clampOrFallbackReason": None,
+                    }
+                )
+                continue
+        active_events.append(ev)
+
+    clips: list[dict[str, Any]] = []
+    manifest_events: list[dict[str, Any]] = []
+    cues_out: list[dict[str, Any]] = []
+    mix_windows: list[dict[str, Any]] = []
+    voice_dependencies: list[dict[str, Any]] = []
+
+    clip_seq = 0
+    cursor_samples = 0
+    pending_intro: dict[str, Any] | None = None
+    last_music_entry: dict[str, Any] | None = None  # {event_id, clip, manifest_ev, audio_start, end_sample, safe_outro_ms, source_version}
+    last_main_event_start = 0
+
+    def _next_clip_id(role: str, eid: str) -> str:
+        nonlocal clip_seq
+        clip_seq += 1
+        return f"clip-{clip_seq:05d}-{role}-{eid}"
+
+    def _fmt_station_time(ms: int) -> str:
+        hh = (ms // 3_600_000) % 24
+        mm = (ms // 60_000) % 60
+        ss = (ms // 1_000) % 60
+        return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+    for idx, ev in enumerate(active_events):
+        ev_samples = int(ev["end_sample"]) - int(ev["start_sample"])
+        if ev_samples <= 0 and ev["kind"] in ("M", "B"):
+            continue
+
+        if ev["kind"] == "M" and ev["track_id"] in tracks_by_id:
+            tr = tracks_by_id[ev["track_id"]]
+            track_file = music_root / tr["rel_path"]
+            if not track_file.is_file():
+                raise FileNotFoundError(f"Missing track file during timeline compile: {track_file}")
+
+            # Exact sample count clamped to ev_samples (respecting actual decoded length)
+            track_samples = ev_samples
+            intro_overlap_s = 0
+            host_eid_for_intro: str | None = None
+            intro_duck_gain = _db_to_gain(-12.0)
+
+            if pending_intro is not None and pending_intro["nextMusicEventId"] == ev["event_id"]:
+                intro_overlap_s = min(int(pending_intro["overlapSamples"]), track_samples // 2)
+                host_eid_for_intro = str(pending_intro["hostEventId"])
+                intro_duck_gain = float(pending_intro["duckGain"])
+                # Record exact effective overlap back onto host's mixDecision!
+                host_md = pending_intro["mixDecision"]
+                host_md["effectiveMs"] = (intro_overlap_s * 1000) // SAMPLE_RATE_48K
+                if intro_overlap_s <= 0:
+                    host_md["appliedMode"] = "dry"
+                    host_md["clampOrFallbackReason"] = "music_too_short_for_intro_overlap"
+                elif intro_overlap_s < int(pending_intro["rawRequestedSamples"]):
+                    host_md["clampOrFallbackReason"] = host_md["clampOrFallbackReason"] or "clamped_to_safe_or_half_limit"
+                pending_intro = None
+            else:
+                pending_intro = None
+
+            if intro_overlap_s > 0:
+                audio_start = cursor_samples - intro_overlap_s
+                fg_start = cursor_samples
+                audio_end = audio_start + track_samples
+                fade_in_s = min((120 * SAMPLE_RATE_48K) // 1000, max(1, intro_overlap_s // 4))
+                rise_s = min(SAMPLE_RATE_48K, max(1, audio_end - fg_start))
+                envelope = [
+                    {"sample": audio_start, "gain": 0.0, "curve": "scurve"},
+                    {"sample": audio_start + fade_in_s, "gain": intro_duck_gain, "curve": "scurve"},
+                    {"sample": fg_start, "gain": intro_duck_gain, "curve": "hold"},
+                    {"sample": fg_start + rise_s, "gain": 1.0, "curve": "scurve"},
+                    {"sample": audio_end, "gain": 1.0, "curve": "hold"},
+                ]
+                mix_windows.append(
+                    {
+                        "mode": "intro",
+                        "startMs": (audio_start * 1000) // SAMPLE_RATE_48K,
+                        "endMs": (fg_start * 1000) // SAMPLE_RATE_48K,
+                        "hostId": host_eid_for_intro,
+                        "musicId": ev["event_id"],
+                    }
+                )
+            else:
+                audio_start = cursor_samples
+                fg_start = cursor_samples
+                audio_end = audio_start + track_samples
+                envelope = [
+                    {"sample": audio_start, "gain": 1.0, "curve": "hold"},
+                    {"sample": audio_end, "gain": 1.0, "curve": "hold"},
+                ]
+
+            m_clip = {
+                "clipId": _next_clip_id("music", ev["event_id"]),
+                "role": "music",
+                "eventId": ev["event_id"],
+                "foregroundEventId": ev["event_id"],
+                "sourcePath": str(track_file),
+                "sourceId": str(ev["track_id"]),
+                "sourceVersion": str(tr.get("content_hash") or ""),
+                "sourceInSample": 0,
+                "startSample": audio_start,
+                "endSample": audio_end,
+                "loop": False,
+                "loopStartSample": 0,
+                "loopEndSample": 0,
+                "crossfadeSamples": 0,
+                "gainEnvelope": envelope,
+            }
+            clips.append(m_clip)
+
+            fg_start_ms = (fg_start * 1000) // SAMPLE_RATE_48K
+            audio_start_ms = (audio_start * 1000) // SAMPLE_RATE_48K
+            ev_end_ms = (audio_end * 1000) // SAMPLE_RATE_48K
+            m_manifest = {
+                "id": ev["event_id"],
+                "kind": "M",
+                "title": ev["title"],
+                "subtitle": ev.get("subtitle"),
+                "stationTime": _fmt_station_time(fg_start_ms),
+                "startMs": fg_start_ms,
+                "audioStartMs": audio_start_ms,
+                "audioEndMs": ev_end_ms,
+                "foregroundStartMs": fg_start_ms,
+                "overlapIntroMs": (intro_overlap_s * 1000) // SAMPLE_RATE_48K,
+                "overlapOutroMs": 0,
+                "endMs": ev_end_ms,
+                "credit": ev.get("subtitle"),
+                "teaser": ev.get("teaser"),
+                "isSpecial": bool(ev.get("is_special")),
+                "spokenLines": [],
+            }
+            manifest_events.append(m_manifest)
+            mix_decisions.append(
+                {
+                    "eventId": ev["event_id"],
+                    "kind": "M",
+                    "audioStartSample": audio_start,
+                    "foregroundStartSample": fg_start,
+                    "overlapSamples": intro_overlap_s,
+                    "sourceVersion": str(tr.get("content_hash") or ""),
+                }
+            )
+            last_main_event_start = fg_start
+            cursor_samples = audio_end
+
+            # Effective safe outro from frozen event or reviewed track metadata
+            tr_safe_outro = int(ev.get("overlap_outro_ms") or 0)
+            if tr_safe_outro <= 0 and int(tr.get("safety_reviewed") or 0) == 1:
+                tr_safe_outro = int(tr.get("safe_outro_ms") or 0)
+            last_music_entry = {
+                "eventId": ev["event_id"],
+                "clip": m_clip,
+                "manifestEv": m_manifest,
+                "audioStart": audio_start,
+                "endSample": audio_end,
+                "trackSamples": track_samples,
+                "safeOutroMs": tr_safe_outro,
+                "sourceVersion": str(tr.get("content_hash") or ""),
+            }
+
+        elif ev["kind"] == "B":
+            direction = json.loads(ev.get("direction_json") or "{}")
+            b_asset = _resolve_b_asset_path(config, direction)
+            if b_asset is None:
+                raise FileNotFoundError(f"B event {ev['event_id']} missing required audio asset")
+
+            has_following = any(
+                active_events[k]["kind"] in ("M", "L", "P") for k in range(idx + 1, len(active_events))
+            )
+            is_parallel = is_parallel_ambient_b_event(ev, has_following_active_event=has_following)
+
+            if is_parallel:
+                # D2 Case 4: Parallel ambient layer does NOT advance main cursor and does NOT break adjacency!
+                amb_start = last_main_event_start
+                amb_end = amb_start + ev_samples
+                amb_gain = _db_to_gain(float(direction.get("ambientGainDb", -18.0)))
+                fade_s = min((120 * SAMPLE_RATE_48K) // 1000, max(1, ev_samples // 6))
+                clips.append(
+                    {
+                        "clipId": _next_clip_id("ambient", ev["event_id"]),
+                        "role": "ambient",
+                        "eventId": ev["event_id"],
+                        "foregroundEventId": None,
+                        "sourcePath": str(b_asset),
+                        "sourceId": b_asset.name,
+                        "sourceVersion": sha256_file(b_asset)[:16],
+                        "sourceInSample": 0,
+                        "startSample": amb_start,
+                        "endSample": amb_end,
+                        "loop": True,
+                        "loopStartSample": 0,
+                        "loopEndSample": 0,
+                        "crossfadeSamples": (100 * SAMPLE_RATE_48K) // 1000,
+                        "gainEnvelope": [
+                            {"sample": amb_start, "gain": 0.0, "curve": "scurve"},
+                            {"sample": amb_start + fade_s, "gain": amb_gain, "curve": "scurve"},
+                            {"sample": amb_end - fade_s, "gain": amb_gain, "curve": "hold"},
+                            {"sample": amb_end, "gain": 0.0, "curve": "scurve"},
+                        ],
+                    }
+                )
+                mix_decisions.append(
+                    {
+                        "eventId": ev["event_id"],
+                        "kind": "B",
+                        "role": "parallel_ambient",
+                        "assetFile": b_asset.name,
+                        "startSample": amb_start,
+                        "endSample": amb_end,
+                        "advancesTimeline": False,
+                    }
+                )
+                # Note: do NOT clear pending_intro or last_music_entry — parallel ambient preserves adjacency!
+            else:
+                # Exclusive B (stinger / timeAnnouncement / exclusive / tailBalance / legacy {}):
+                # breaks adjacency and advances main timeline cursor!
+                pending_intro = None
+                last_music_entry = None
+                is_loop_b = bool(direction.get("intentionalRoomTone") or direction.get("tailBalance"))
+                if not is_loop_b:
+                    actual_b_s = _measure_pcm_samples_48k(b_asset)
+                    if actual_b_s < ev_samples:
+                        raise ValueError(
+                            f"Non-looping B asset {b_asset.name} is too short ({actual_b_s} < {ev_samples} samples); refusing zero-padding"
+                        )
+                b_start = cursor_samples
+                b_end = cursor_samples + ev_samples
+                clips.append(
+                    {
+                        "clipId": _next_clip_id("stinger", ev["event_id"]),
+                        "role": "stinger",
+                        "eventId": ev["event_id"],
+                        "foregroundEventId": ev["event_id"],
+                        "sourcePath": str(b_asset),
+                        "sourceId": b_asset.name,
+                        "sourceVersion": sha256_file(b_asset)[:16],
+                        "sourceInSample": 0,
+                        "startSample": b_start,
+                        "endSample": b_end,
+                        "loop": is_loop_b,
+                        "loopStartSample": 0,
+                        "loopEndSample": 0,
+                        "crossfadeSamples": (100 * SAMPLE_RATE_48K) // 1000 if is_loop_b else 0,
+                        "gainEnvelope": [
+                            {"sample": b_start, "gain": 1.0, "curve": "hold"},
+                            {"sample": b_end, "gain": 1.0, "curve": "hold"},
+                        ],
+                    }
+                )
+                ev_start_ms = (b_start * 1000) // SAMPLE_RATE_48K
+                ev_end_ms = (b_end * 1000) // SAMPLE_RATE_48K
+                manifest_events.append(
+                    {
+                        "id": ev["event_id"],
+                        "kind": "B",
+                        "title": ev["title"],
+                        "subtitle": ev.get("subtitle"),
+                        "stationTime": _fmt_station_time(ev_start_ms),
+                        "startMs": ev_start_ms,
+                        "audioStartMs": ev_start_ms,
+                        "audioEndMs": ev_end_ms,
+                        "foregroundStartMs": ev_start_ms,
+                        "endMs": ev_end_ms,
+                        "credit": None,
+                        "teaser": ev.get("teaser"),
+                        "isSpecial": bool(ev.get("is_special")),
+                        "spokenLines": [],
+                    }
+                )
+                mix_decisions.append(
+                    {
+                        "eventId": ev["event_id"],
+                        "kind": "B",
+                        "role": "exclusive",
+                        "assetFile": b_asset.name,
+                        "samples": ev_samples,
+                        "advancesTimeline": True,
+                    }
+                )
+                last_main_event_start = b_start
+                cursor_samples = b_end
+
+        else:
+            # Spoken slot ('L' or 'P')
+            pending_intro = None
+            ev_lines = lines_by_event.get(ev["event_id"], [])
+            line_records: list[dict[str, Any]] = []
+            speech_samples = 0
+            for l_i, line in enumerate(ev_lines):
+                wav_rel = line.get("wav_rel_path")
+                wav_path = (config.state_dir / wav_rel) if wav_rel else None
+                if not wav_path or not wav_path.is_file():
+                    raise FileNotFoundError(f"Missing voice WAV during compile: {wav_rel}")
+                line_samples = _measure_pcm_samples_48k(wav_path)
+                if line_samples <= 0:
+                    continue
+                pause_s = _line_pause_samples(line, l_i == len(ev_lines) - 1)
+                wav_sha = line.get("approved_wav_sha") or sha256_file(wav_path)
+                voice_dependencies.append(
+                    {
+                        "lineId": line["line_id"],
+                        "takeId": line.get("take_id"),
+                        "cacheKey": line.get("take_cache_key"),
+                        "wavRelPath": wav_rel,
+                        "wavSha": wav_sha,
+                        "reviewRun": line.get("approval_run"),
+                    }
+                )
+                line_records.append(
+                    {
+                        "line": line,
+                        "wavPath": wav_path,
+                        "wavSha": wav_sha,
+                        "samples": line_samples,
+                        "pauseSamples": pause_s,
+                    }
+                )
+                speech_samples += line_samples + pause_s
+
+            if speech_samples <= 0:
+                continue
+
+            ev_dir = json.loads(ev.get("direction_json") or "{}")
+            ev_budget = json.loads(ev.get("budget_json") or "{}")
+            ev_brief = ev_budget.get("editorialBrief") if isinstance(ev_budget.get("editorialBrief"), dict) else {}
+            prev_m, next_m, _ = find_audible_neighbors(active_events, idx)
+
+            raw_mix_mode = ev_dir.get("mixMode")
+            transition = ev_dir.get("transition")
+            raw_req_ov = ev_dir.get("requestedOverlapMs")
+            # STRICT D2 Case 3: missing/null/bool/negative requestedOverlapMs ALWAYS treated as 0 (NEVER default 2600!)
+            if isinstance(raw_req_ov, bool) or raw_req_ov is None:
+                req_ov_ms = 0
+            else:
+                try:
+                    req_ov_ms = max(0, int(raw_req_ov))
+                except Exception:
+                    req_ov_ms = 0
+
+            # Resolve requested mode
+            if raw_mix_mode in ("dry", "intro", "outro", "bed"):
+                requested_mode = str(raw_mix_mode)
+            elif transition == "clean" or req_ov_ms <= 0:
+                requested_mode = "dry"
+            elif transition == "under_last_line" or (transition is None and req_ov_ms > 0):
+                requested_mode = "intro"
+            else:
+                requested_mode = "dry"
+
+            applied_mode = "dry"
+            effective_ms = 0
+            clamp_reason: str | None = None
+            source_version: str | None = None
+            v_start = cursor_samples
+            outro_overlap_s = 0
+
+            # Mode 1: OUTRO (talk over previous audible music's verified safe outro)
+            if requested_mode == "outro":
+                if (
+                    prev_m is None
+                    or last_music_entry is None
+                    or last_music_entry["eventId"] != prev_m["event_id"]
+                ):
+                    clamp_reason = "no_audible_previous_music"
+                elif last_music_entry["safeOutroMs"] <= 0:
+                    clamp_reason = "no_verified_safe_outro"
+                elif req_ov_ms <= 0:
+                    clamp_reason = "requested_overlap_zero"
+                else:
+                    safe_out_s = (last_music_entry["safeOutroMs"] * SAMPLE_RATE_48K) // 1000
+                    req_out_s = (req_ov_ms * SAMPLE_RATE_48K) // 1000
+                    cap_s = min(safe_out_s, last_music_entry["trackSamples"] // 2, speech_samples)
+                    outro_overlap_s = min(req_out_s, cap_s)
+                    if outro_overlap_s > 0:
+                        applied_mode = "outro"
+                        effective_ms = (outro_overlap_s * 1000) // SAMPLE_RATE_48K
+                        source_version = last_music_entry["sourceVersion"]
+                        if outro_overlap_s < req_out_s:
+                            clamp_reason = "clamped_to_safe_outro_limit"
+                        v_start = last_music_entry["endSample"] - outro_overlap_s
+                        # Duck previous music smoothly without truncating its outro tail!
+                        pm_clip = last_music_entry["clip"]
+                        pm_end = last_music_entry["endSample"]
+                        duck_g = _db_to_gain(float(ev_dir.get("duckDb", -12.0)))
+                        ramp_down_s = min((200 * SAMPLE_RATE_48K) // 1000, max(1, (v_start - last_music_entry["audioStart"]) // 2))
+                        fade_out_s = min((180 * SAMPLE_RATE_48K) // 1000, max(1, outro_overlap_s // 4))
+                        # Trim previous trailing unity hold knot and splice smooth duck + fade-out
+                        base_knots = [k for k in pm_clip["gainEnvelope"] if int(k["sample"]) < (v_start - ramp_down_s)]
+                        base_knots.extend(
+                            [
+                                {"sample": v_start - ramp_down_s, "gain": 1.0, "curve": "hold"},
+                                {"sample": v_start, "gain": duck_g, "curve": "scurve"},
+                                {"sample": pm_end - fade_out_s, "gain": duck_g, "curve": "hold"},
+                                {"sample": pm_end, "gain": 0.0, "curve": "scurve"},
+                            ]
+                        )
+                        pm_clip["gainEnvelope"] = base_knots
+                        # Update previous music foreground endMs -> v_start while keeping audioEndMs = pm_end!
+                        last_music_entry["manifestEv"]["endMs"] = (v_start * 1000) // SAMPLE_RATE_48K
+                        last_music_entry["manifestEv"]["overlapOutroMs"] = effective_ms
+                        mix_windows.append(
+                            {
+                                "mode": "outro",
+                                "startMs": (v_start * 1000) // SAMPLE_RATE_48K,
+                                "endMs": (pm_end * 1000) // SAMPLE_RATE_48K,
+                                "hostId": ev["event_id"],
+                                "musicId": prev_m["event_id"],
+                            }
+                        )
+                    else:
+                        clamp_reason = "outro_window_too_short"
+
+            v_end = v_start + speech_samples
+
+            # Emit exact voice clips and exact sample-aligned subtitle cues
+            offset_in_slot = 0
+            for lr in line_records:
+                ln = lr["line"]
+                ls = lr["samples"]
+                c_s = v_start + offset_in_slot
+                c_e = c_s + ls
+                clips.append(
+                    {
+                        "clipId": _next_clip_id("voice", ln["line_id"]),
+                        "role": "voice",
+                        "eventId": ev["event_id"],
+                        "foregroundEventId": ev["event_id"],
+                        "sourcePath": str(lr["wavPath"]),
+                        "sourceId": str(ln.get("take_id") or ln["line_id"]),
+                        "sourceVersion": str(lr["wavSha"])[:16],
+                        "sourceInSample": 0,
+                        "startSample": c_s,
+                        "endSample": c_e,
+                        "loop": False,
+                        "loopStartSample": 0,
+                        "loopEndSample": 0,
+                        "crossfadeSamples": 0,
+                        "gainEnvelope": [
+                            {"sample": c_s, "gain": 1.0, "curve": "hold"},
+                            {"sample": c_e, "gain": 1.0, "curve": "hold"},
+                        ],
+                    }
+                )
+                c_start_ms = (c_s * 1000) // SAMPLE_RATE_48K
+                c_end_ms = (c_e * 1000) // SAMPLE_RATE_48K
+                cues_out.append(
+                    {
+                        "id": ln["line_id"],
+                        "eventId": ev["event_id"],
+                        "startMs": c_start_ms,
+                        "spokenEndMs": c_end_ms,
+                        "hideMs": c_end_ms + 300,
+                        "text": ln["display_text"],
+                    }
+                )
+                offset_in_slot += ls + lr["pauseSamples"]
+
+            # Mode 2: BED (continuous approved instrumental bed across entire speech + inter-line pauses)
+            if requested_mode == "bed":
+                bed_row, bed_path, bed_err = _resolve_approved_bed(
+                    approved_beds, config, ev_dir, str(ev.get("daypart") or "night")
+                )
+                if bed_row is None or bed_path is None:
+                    if ev_dir.get("promisesBedPlaying"):
+                        raise PreflightBlockedError(
+                            [f"Slot {ev['event_id']} script promises active bed but {bed_err}"]
+                        )
+                    applied_mode = "dry"
+                    clamp_reason = bed_err or "no_approved_bed"
+                else:
+                    applied_mode = "bed"
+                    effective_ms = (speech_samples * 1000) // SAMPLE_RATE_48K
+                    source_version = f"{bed_row['bed_id']}:{bed_row['version']}:{str(bed_row['content_hash'])[:12]}"
+                    bed_duck_db = float(ev_dir.get("bedDuckDb", bed_row.get("target_duck_db", -16.0)))
+                    bed_duck_gain = _db_to_gain(bed_duck_db)
+                    fade_in_s = min((180 * SAMPLE_RATE_48K) // 1000, max(1, speech_samples // 8))
+                    fade_out_s = min((250 * SAMPLE_RATE_48K) // 1000, max(1, speech_samples // 8))
+                    clips.append(
+                        {
+                            "clipId": _next_clip_id("bed", ev["event_id"]),
+                            "role": "bed",
+                            "eventId": ev["event_id"],
+                            "foregroundEventId": None,
+                            "sourcePath": str(bed_path),
+                            "sourceId": str(bed_row["bed_id"]),
+                            "sourceVersion": source_version,
+                            "sourceInSample": 0,
+                            "startSample": v_start,
+                            "endSample": v_end,
+                            "loop": True,
+                            "loopStartSample": int(bed_row.get("loop_start_sample") or 0),
+                            "loopEndSample": int(bed_row.get("loop_end_sample") or 0),
+                            "crossfadeSamples": (int(bed_row.get("crossfade_ms") or 200) * SAMPLE_RATE_48K) // 1000,
+                            # Constant gain across ALL speech lines & inter-line pauses -> ZERO pumping!
+                            "gainEnvelope": [
+                                {"sample": v_start, "gain": 0.0, "curve": "scurve"},
+                                {"sample": v_start + fade_in_s, "gain": bed_duck_gain, "curve": "scurve"},
+                                {"sample": v_end - fade_out_s, "gain": bed_duck_gain, "curve": "hold"},
+                                {"sample": v_end, "gain": 0.0, "curve": "scurve"},
+                            ],
+                        }
+                    )
+                    mix_windows.append(
+                        {
+                            "mode": "bed",
+                            "startMs": (v_start * 1000) // SAMPLE_RATE_48K,
+                            "endMs": (v_end * 1000) // SAMPLE_RATE_48K,
+                            "hostId": ev["event_id"],
+                            "musicId": None,
+                            "bedId": str(bed_row["bed_id"]),
+                        }
+                    )
+
+            # Mode 3: INTRO (prepare overlap onto immediately following audible M event; never combined with outro/bed)
+            host_mix_decision = {
+                "eventId": ev["event_id"],
+                "kind": ev["kind"],
+                "requestedMode": requested_mode,
+                "appliedMode": applied_mode,
+                "requestedMs": req_ov_ms if requested_mode in ("intro", "outro") else (
+                    (speech_samples * 1000) // SAMPLE_RATE_48K if requested_mode == "bed" else 0
+                ),
+                "effectiveMs": effective_ms,
+                "sourceVersion": source_version,
+                "clampOrFallbackReason": clamp_reason,
+            }
+
+            if requested_mode == "intro":
+                if next_m is None:
+                    host_mix_decision["clampOrFallbackReason"] = "no_audible_next_music"
+                elif transition == "clean":
+                    host_mix_decision["clampOrFallbackReason"] = "transition_clean_forbids_overlap"
+                else:
+                    safe_intro_ms = int(next_m.get("overlap_intro_ms") or 0)
+                    brief_cap_ms = (
+                        int(ev_brief["maxOverlapMs"])
+                        if ("maxOverlapMs" in ev_brief and ev_brief["maxOverlapMs"] is not None)
+                        else safe_intro_ms
+                    )
+                    eff_cap_ms = min(safe_intro_ms, brief_cap_ms) if ev_brief else safe_intro_ms
+                    if eff_cap_ms <= 0:
+                        host_mix_decision["clampOrFallbackReason"] = "safe_intro_or_brief_cap_zero"
+                    elif req_ov_ms <= 0:
+                        host_mix_decision["clampOrFallbackReason"] = "requested_overlap_zero"
+                    else:
+                        raw_req_s = (req_ov_ms * SAMPLE_RATE_48K) // 1000
+                        cap_s = min((eff_cap_ms * SAMPLE_RATE_48K) // 1000, speech_samples // 2)
+                        overlap_s = min(raw_req_s, cap_s)
+                        if overlap_s > 0:
+                            host_mix_decision["appliedMode"] = "intro"
+                            host_mix_decision["effectiveMs"] = (overlap_s * 1000) // SAMPLE_RATE_48K
+                            tr_n = tracks_by_id.get(next_m["track_id"]) or {}
+                            host_mix_decision["sourceVersion"] = str(tr_n.get("content_hash") or "")
+                            if overlap_s < raw_req_s:
+                                host_mix_decision["clampOrFallbackReason"] = "clamped_to_safe_intro_or_half_speech"
+                            pending_intro = {
+                                "hostEventId": ev["event_id"],
+                                "nextMusicEventId": next_m["event_id"],
+                                "overlapSamples": overlap_s,
+                                "rawRequestedSamples": raw_req_s,
+                                "duckGain": _db_to_gain(float(ev_dir.get("duckDb", -12.0))),
+                                "mixDecision": host_mix_decision,
+                            }
+                        else:
+                            host_mix_decision["clampOrFallbackReason"] = "speech_too_short_for_overlap"
+
+            mix_decisions.append(host_mix_decision)
+
+            ev_start_ms = (v_start * 1000) // SAMPLE_RATE_48K
+            ev_end_ms = (v_end * 1000) // SAMPLE_RATE_48K
+            manifest_events.append(
+                {
+                    "id": ev["event_id"],
+                    "kind": ev["kind"],
+                    "title": ev["title"],
+                    "subtitle": ev.get("subtitle"),
+                    "stationTime": _fmt_station_time(ev_start_ms),
+                    "startMs": ev_start_ms,
+                    "audioStartMs": ev_start_ms,
+                    "audioEndMs": ev_end_ms,
+                    "foregroundStartMs": ev_start_ms,
+                    "endMs": ev_end_ms,
+                    "mixMode": host_mix_decision["appliedMode"],
+                    "credit": None,
+                    "teaser": ev.get("teaser"),
+                    "isSpecial": bool(ev.get("is_special")),
+                    "spokenLines": [lr["line"]["display_text"] for lr in line_records],
+                }
+            )
+            last_main_event_start = v_start
+            cursor_samples = max(cursor_samples, v_end)
+            last_music_entry = None
+
+    # Total samples covers the max endSample of all compiled clips (at least cursor_samples)
+    total_samples = max(cursor_samples, max((int(c["endSample"]) for c in clips), default=0))
+    return {
+        "clips": clips,
+        "manifestEvents": manifest_events,
+        "cues": cues_out,
+        "mixWindows": mix_windows,
+        "mixDecisions": mix_decisions,
+        "voiceDependencies": voice_dependencies,
+        "totalSamples": total_samples,
+    }
 
 
 def _decode_full_pcm_s16le_48k_stereo(path: Path) -> bytes:
@@ -506,8 +1526,17 @@ def render_plan_streaming_m4a(
 
         tracks_by_id = {
             r["id"]: dict(r)
-            for r in conn.execute("SELECT id, rel_path, title, artist FROM tracks").fetchall()
+            for r in conn.execute(
+                "SELECT id, rel_path, title, artist, content_hash, intro_safe_ms, safe_outro_ms, safety_reviewed FROM tracks"
+            ).fetchall()
         }
+        approved_beds = []
+        for br in conn.execute(
+            "SELECT * FROM music_beds WHERE approved = 1 AND is_vocal = 0 ORDER BY bed_id ASC"
+        ).fetchall():
+            bd = dict(br)
+            bd["allowed_dayparts"] = json.loads(bd.get("allowed_dayparts_json") or "[]")
+            approved_beds.append(bd)
         lines_by_event: dict[str, list[dict[str, Any]]] = {}
         for lr in conn.execute(
             """
@@ -629,6 +1658,126 @@ def render_plan_streaming_m4a(
             shutil.rmtree(staging_dir)
         staging_dir.mkdir(parents=True, exist_ok=True)
 
+        # Pre-compile exact 48kHz integer-sample timeline BEFORE spawning FFmpeg encoder (D3 #3 / E2 #1)
+        compiled = compile_timeline_clips(
+            config=config,
+            events=events,
+            tracks_by_id=tracks_by_id,
+            lines_by_event=lines_by_event,
+            approved_beds=approved_beds,
+            music_root=music_root,
+        )
+
+        # Rebalance compiled 48kHz timeline to exact target service-day duration for production renders
+        if not is_audition:
+            _, _, day_target_samples = compute_service_day_bounds(service_date, plan["timezone"])
+            target_day_samples = int(plan["total_duration_samples_48k"]) if allow_short_test else day_target_samples
+            deficit = target_day_samples - int(compiled["totalSamples"])
+
+            if deficit != 0:
+                bal_events = list(events)
+                used_tids = {e.get("track_id") for e in bal_events if e["kind"] == "M" and e.get("track_id")}
+                filler_idx = 0
+                extra_decisions: list[dict[str, Any]] = []
+
+                if deficit > 0 and pool_fillers:
+                    ordered_fillers = [f for f in pool_fillers if f["id"] not in used_tids] + [
+                        f for f in pool_fillers if f["id"] in used_tids
+                    ]
+                    for cand in ordered_fillers:
+                        c_dur = int(cand["duration_samples_48k"])
+                        if c_dur <= 0 or c_dur > deficit:
+                            continue
+                        tfile = music_root / cand["rel_path"]
+                        if not tfile.is_file():
+                            continue
+                        filler_idx += 1
+                        bal_events.append(
+                            {
+                                "event_id": f"M-fill-{filler_idx:03d}",
+                                "kind": "M",
+                                "title": cand["title"],
+                                "subtitle": cand["artist"],
+                                "track_id": cand["id"],
+                                "start_sample": 0,
+                                "end_sample": c_dur,
+                                "overlap_intro_ms": 0,
+                                "teaser": None,
+                                "direction_json": "{}",
+                                "is_special": 0,
+                            }
+                        )
+                        deficit -= c_dur
+                        extra_decisions.append(
+                            {"eventId": f"M-fill-{filler_idx:03d}", "action": "balanced_filler_track", "samples": c_dur}
+                        )
+                        if deficit <= 0:
+                            break
+
+                if deficit > 0:
+                    rt_asset = _resolve_b_asset_path(config, {"intentionalRoomTone": True})
+                    if rt_asset is not None:
+                        bal_events.append(
+                            {
+                                "event_id": "B-balance-tail",
+                                "kind": "B",
+                                "title": "炉边余温 · 时长配平",
+                                "subtitle": "工坊环境声",
+                                "track_id": None,
+                                "start_sample": 0,
+                                "end_sample": deficit,
+                                "overlap_intro_ms": 0,
+                                "teaser": None,
+                                "direction_json": json.dumps({"intentionalRoomTone": True, "tailBalance": True}),
+                                "is_special": 0,
+                            }
+                        )
+                        extra_decisions.append(
+                            {"eventId": "B-balance-tail", "action": "balanced_room_tone_tail", "samples": deficit}
+                        )
+                        deficit = 0
+                    elif abs(deficit) > (250 * SAMPLE_RATE_48K) // 1000:
+                        raise PreflightBlockedError(
+                            [
+                                f"Compiled production timeline is short by {deficit / SAMPLE_RATE_48K:.2f}s "
+                                f"(target={target_day_samples / SAMPLE_RATE_48K:.2f}s) and no compliant filler track or loopable room_tone is available"
+                            ]
+                        )
+
+                if deficit < 0:
+                    excess = -deficit
+                    if bal_events and bal_events[-1]["kind"] == "B":
+                        tail_dir = json.loads(bal_events[-1].get("direction_json") or "{}")
+                        tail_len = int(bal_events[-1]["end_sample"]) - int(bal_events[-1]["start_sample"])
+                        if tail_dir.get("intentionalRoomTone") and tail_len > excess:
+                            bal_events[-1] = dict(bal_events[-1])
+                            bal_events[-1]["end_sample"] = int(bal_events[-1]["start_sample"]) + (tail_len - excess)
+                            excess = 0
+                    if excess > (250 * SAMPLE_RATE_48K) // 1000:
+                        raise PreflightBlockedError(
+                            [
+                                f"Compiled production timeline exceeds service day by {excess / SAMPLE_RATE_48K:.2f}s; refusing to truncate speech"
+                            ]
+                        )
+
+                compiled = compile_timeline_clips(
+                    config=config,
+                    events=bal_events,
+                    tracks_by_id=tracks_by_id,
+                    lines_by_event=lines_by_event,
+                    approved_beds=approved_beds,
+                    music_root=music_root,
+                )
+                compiled["mixDecisions"].extend(extra_decisions)
+
+        cues_out = compiled["cues"]
+        manifest_events = compiled["manifestEvents"]
+        mix_decisions = compiled["mixDecisions"]
+        mix_windows = compiled["mixWindows"]
+        voice_dependencies = compiled["voiceDependencies"]
+        compiled_clips = compiled["clips"]
+        total_compiled_samples = int(compiled["totalSamples"])
+
         # Explicit aresample=48000 AFTER loudnorm prevents loudnorm's 96kHz/192kHz upsampling!
         encode_cmd = [
             "ffmpeg",
@@ -666,398 +1815,7 @@ def render_plan_streaming_m4a(
         )
         assert proc.stdin is not None
 
-        cues_out: list[dict[str, Any]] = []
-        manifest_events: list[dict[str, Any]] = []
-        mix_decisions: list[dict[str, Any]] = []
-        voice_dependencies: list[dict[str, Any]] = []
-        cursor_samples = 0
-
-        # Filter out empty music_only L/P events so they NEVER emit dead silence holes!
-        active_events: list[dict[str, Any]] = []
-        for ev in events:
-            if ev["kind"] in ("L", "P"):
-                ev_lines = lines_by_event.get(ev["event_id"], [])
-                if not ev_lines:
-                    mix_decisions.append(
-                        {
-                            "eventId": ev["event_id"],
-                            "kind": ev["kind"],
-                            "action": "omitted_music_only_no_silence_hole",
-                        }
-                    )
-                    continue
-            active_events.append(ev)
-
-        # Rebalance compiled 48kHz timeline to exact target service-day duration for production renders
-        def _line_pause_samples(line_row: dict[str, Any], is_last: bool) -> int:
-            if is_last:
-                return 0
-            raw_pms = line_row.get("pause_after_ms")
-            pms = 320 if raw_pms is None else max(0, min(10000, int(raw_pms)))
-            return (pms * SAMPLE_RATE_48K) // 1000
-
-        if not is_audition:
-            _, _, day_target_samples = compute_service_day_bounds(service_date, plan["timezone"])
-            target_day_samples = int(plan["total_duration_samples_48k"]) if allow_short_test else day_target_samples
-
-            def _estimate_compiled_samples(ev_list: list[dict[str, Any]]) -> int:
-                est = 0
-                prev_ov = 0
-                for j, e in enumerate(ev_list):
-                    if e["kind"] == "M":
-                        s = int(e["end_sample"]) - int(e["start_sample"])
-                        ov = min(prev_ov, s // 2) if prev_ov > 0 else 0
-                        est += s - ov
-                        prev_ov = 0
-                    elif e["kind"] == "B":
-                        est += max(0, int(e["end_sample"]) - int(e["start_sample"]))
-                        prev_ov = 0
-                    else:
-                        el = lines_by_event.get(e["event_id"], [])
-                        sp_s = 0
-                        for li, ln in enumerate(el):
-                            wp = (config.state_dir / ln["wav_rel_path"]) if ln.get("wav_rel_path") else None
-                            if wp and wp.is_file():
-                                sp_s += len(_decode_full_pcm_s16le_48k_stereo(wp)) // 4
-                            sp_s += _line_pause_samples(ln, li == len(el) - 1)
-                        est += sp_s
-                        nxt = ev_list[j + 1] if (j + 1) < len(ev_list) else None
-                        if nxt and nxt["kind"] == "M":
-                            safe_ms = int(nxt.get("overlap_intro_ms") or 0)
-                            edir = json.loads(e.get("direction_json") or "{}")
-                            req_ms = edir.get("requestedOverlapMs")
-                            if safe_ms > 0 and (req_ms is None or int(req_ms) > 0):
-                                eff_ms = min(safe_ms, int(req_ms) if req_ms is not None else min(safe_ms, 2600))
-                                prev_ov = min((eff_ms * SAMPLE_RATE_48K) // 1000, sp_s // 2)
-                            else:
-                                prev_ov = 0
-                        else:
-                            prev_ov = 0
-                return est
-
-            est_total = _estimate_compiled_samples(active_events)
-            deficit = target_day_samples - est_total
-            used_tids = {e.get("track_id") for e in active_events if e["kind"] == "M" and e.get("track_id")}
-            filler_idx = 0
-
-            # 1. Fill deficit with compliant unused tracks from the plan's pool
-            if deficit > 0 and pool_fillers:
-                ordered_fillers = [f for f in pool_fillers if f["id"] not in used_tids] + [
-                    f for f in pool_fillers if f["id"] in used_tids
-                ]
-                for cand in ordered_fillers:
-                    c_dur = int(cand["duration_samples_48k"])
-                    if c_dur <= 0 or c_dur > deficit:
-                        continue
-                    tfile = music_root / cand["rel_path"]
-                    if not tfile.is_file():
-                        continue
-                    filler_idx += 1
-                    active_events.append(
-                        {
-                            "event_id": f"M-fill-{filler_idx:03d}",
-                            "kind": "M",
-                            "title": cand["title"],
-                            "subtitle": cand["artist"],
-                            "track_id": cand["id"],
-                            "start_sample": 0,
-                            "end_sample": c_dur,
-                            "overlap_intro_ms": 0,
-                            "teaser": None,
-                            "direction_json": "{}",
-                            "is_special": 0,
-                        }
-                    )
-                    deficit -= c_dur
-                    mix_decisions.append({"eventId": f"M-fill-{filler_idx:03d}", "action": "balanced_filler_track", "samples": c_dur})
-                    if deficit <= 0:
-                        break
-
-            # 2. Fill remaining tail with loopable room_tone B asset (no dead silence!)
-            if deficit > 0:
-                rt_asset = _resolve_b_asset_path(config, {"intentionalRoomTone": True})
-                if rt_asset is not None:
-                    active_events.append(
-                        {
-                            "event_id": "B-balance-tail",
-                            "kind": "B",
-                            "title": "炉边余温 · 时长配平",
-                            "subtitle": "工坊环境声",
-                            "track_id": None,
-                            "start_sample": 0,
-                            "end_sample": deficit,
-                            "overlap_intro_ms": 0,
-                            "teaser": None,
-                            "direction_json": json.dumps({"intentionalRoomTone": True}),
-                            "is_special": 0,
-                        }
-                    )
-                    mix_decisions.append({"eventId": "B-balance-tail", "action": "balanced_room_tone_tail", "samples": deficit})
-                    deficit = 0
-                elif abs(deficit) > (250 * SAMPLE_RATE_48K) // 1000:
-                    raise PreflightBlockedError(
-                        [
-                            f"Compiled production timeline is short by {deficit / SAMPLE_RATE_48K:.2f}s "
-                            f"(target={target_day_samples / SAMPLE_RATE_48K:.2f}s) and no compliant filler track or loopable room_tone is available"
-                        ]
-                    )
-
-            # 3. Trim excess from trailing loopable B room_tone if present; refuse truncating speech!
-            if deficit < 0:
-                excess = -deficit
-                if active_events and active_events[-1]["kind"] == "B":
-                    tail_dir = json.loads(active_events[-1].get("direction_json") or "{}")
-                    tail_len = int(active_events[-1]["end_sample"]) - int(active_events[-1]["start_sample"])
-                    if tail_dir.get("intentionalRoomTone") and tail_len > excess:
-                        active_events[-1] = dict(active_events[-1])
-                        active_events[-1]["end_sample"] = int(active_events[-1]["start_sample"]) + (tail_len - excess)
-                        excess = 0
-                if excess > (250 * SAMPLE_RATE_48K) // 1000:
-                    raise PreflightBlockedError(
-                        [f"Compiled production timeline exceeds service day by {excess / SAMPLE_RATE_48K:.2f}s; refusing to truncate speech"]
-                    )
-
-        pending_overlap_voice_pcm: bytes = b""
-        pending_overlap_samples = 0
-
-        for idx, ev in enumerate(active_events):
-            ev_samples = int(ev["end_sample"]) - int(ev["start_sample"])
-            if ev_samples <= 0:
-                continue
-
-            if ev["kind"] == "M" and ev["track_id"] in tracks_by_id:
-                tr = tracks_by_id[ev["track_id"]]
-                track_file = music_root / tr["rel_path"]
-                if not track_file.is_file():
-                    raise FileNotFoundError(f"Missing track file during render: {track_file}")
-                pcm = _decode_to_pcm_s16le_48k_stereo(track_file, ev_samples)
-                track_samples = len(pcm) // 4
-                if track_samples <= 0:
-                    raise RuntimeError(f"Decoded 0 samples for track {track_file}")
-
-                overlap_s = min(pending_overlap_samples, track_samples // 2) if pending_overlap_voice_pcm else 0
-                if overlap_s > 0:
-                    # Flush any un-overlapped prefix of pending voice if track was shorter than expected
-                    if overlap_s < pending_overlap_samples:
-                        extra = (pending_overlap_samples - overlap_s) * 4
-                        proc.stdin.write(pending_overlap_voice_pcm[:extra])
-                        pending_overlap_voice_pcm = pending_overlap_voice_pcm[extra:]
-                    mixed_head = _mix_pcm_s16le_overlap(
-                        pending_overlap_voice_pcm[: overlap_s * 4],
-                        pcm[: overlap_s * 4],
-                        duck_gain=0.2512,
-                    )
-                    proc.stdin.write(mixed_head)
-                    rise_s = min(SAMPLE_RATE_48K, track_samples - overlap_s)
-                    if rise_s > 0:
-                        risen = _apply_s_curve_gain_s16le(
-                            pcm[overlap_s * 4 : (overlap_s + rise_s) * 4],
-                            start_gain=0.2512,
-                            end_gain=1.0,
-                        )
-                        proc.stdin.write(risen)
-                    rem_offset = (overlap_s + rise_s) * 4
-                    if rem_offset < len(pcm):
-                        proc.stdin.write(pcm[rem_offset:])
-                    audio_start_sample = cursor_samples - overlap_s
-                    foreground_start_sample = cursor_samples
-                    cursor_samples += track_samples - overlap_s
-                    pending_overlap_voice_pcm = b""
-                    pending_overlap_samples = 0
-                else:
-                    if pending_overlap_voice_pcm:
-                        proc.stdin.write(pending_overlap_voice_pcm)
-                        pending_overlap_voice_pcm = b""
-                        pending_overlap_samples = 0
-                    proc.stdin.write(pcm)
-                    audio_start_sample = cursor_samples
-                    foreground_start_sample = cursor_samples
-                    cursor_samples += track_samples
-
-                fg_start_ms = (foreground_start_sample * 1000) // SAMPLE_RATE_48K
-                audio_start_ms = (audio_start_sample * 1000) // SAMPLE_RATE_48K
-                ev_end_ms = (cursor_samples * 1000) // SAMPLE_RATE_48K
-                hh = (fg_start_ms // 3_600_000) % 24
-                mm = (fg_start_ms // 60_000) % 60
-                ss = (fg_start_ms // 1_000) % 60
-                manifest_events.append(
-                    {
-                        "id": ev["event_id"],
-                        "kind": "M",
-                        "title": ev["title"],
-                        "subtitle": ev.get("subtitle"),
-                        "stationTime": f"{hh:02d}:{mm:02d}:{ss:02d}",
-                        "startMs": fg_start_ms,
-                        "audioStartMs": audio_start_ms,
-                        "foregroundStartMs": fg_start_ms,
-                        "overlapIntroMs": (overlap_s * 1000) // SAMPLE_RATE_48K,
-                        "endMs": ev_end_ms,
-                        "credit": ev.get("subtitle"),
-                        "teaser": ev.get("teaser"),
-                        "isSpecial": bool(ev.get("is_special")),
-                        "spokenLines": [],
-                    }
-                )
-                mix_decisions.append(
-                    {
-                        "eventId": ev["event_id"],
-                        "kind": "M",
-                        "audioStartSample": audio_start_sample,
-                        "foregroundStartSample": foreground_start_sample,
-                        "overlapSamples": overlap_s,
-                    }
-                )
-            elif ev["kind"] == "B":
-                if pending_overlap_voice_pcm:
-                    proc.stdin.write(pending_overlap_voice_pcm)
-                    pending_overlap_voice_pcm = b""
-                    pending_overlap_samples = 0
-                direction = json.loads(ev.get("direction_json") or "{}")
-                b_asset = _resolve_b_asset_path(config, direction)
-                if b_asset is None:
-                    raise FileNotFoundError(f"B event {ev['event_id']} missing required audio asset")
-                b_pcm = _decode_b_asset_pcm(
-                    b_asset,
-                    ev_samples,
-                    loop_if_short=bool(direction.get("intentionalRoomTone")),
-                )
-                b_samples = len(b_pcm) // 4
-                proc.stdin.write(b_pcm)
-                ev_start_ms = (cursor_samples * 1000) // SAMPLE_RATE_48K
-                ev_end_ms = ((cursor_samples + b_samples) * 1000) // SAMPLE_RATE_48K
-                hh = (ev_start_ms // 3_600_000) % 24
-                mm = (ev_start_ms // 60_000) % 60
-                ss = (ev_start_ms // 1_000) % 60
-                manifest_events.append(
-                    {
-                        "id": ev["event_id"],
-                        "kind": "B",
-                        "title": ev["title"],
-                        "subtitle": ev.get("subtitle"),
-                        "stationTime": f"{hh:02d}:{mm:02d}:{ss:02d}",
-                        "startMs": ev_start_ms,
-                        "audioStartMs": ev_start_ms,
-                        "foregroundStartMs": ev_start_ms,
-                        "endMs": ev_end_ms,
-                        "credit": None,
-                        "teaser": ev.get("teaser"),
-                        "isSpecial": bool(ev.get("is_special")),
-                        "spokenLines": [],
-                    }
-                )
-                mix_decisions.append(
-                    {
-                        "eventId": ev["event_id"],
-                        "kind": "B",
-                        "assetFile": b_asset.name,
-                        "samples": b_samples,
-                    }
-                )
-                cursor_samples += b_samples
-            else:
-                if pending_overlap_voice_pcm:
-                    proc.stdin.write(pending_overlap_voice_pcm)
-                    pending_overlap_voice_pcm = b""
-                    pending_overlap_samples = 0
-
-                ev_lines = lines_by_event.get(ev["event_id"], [])
-                speech_chunks: list[bytes] = []
-                written_samples = 0
-                ev_start_sample = cursor_samples
-                for l_i, line in enumerate(ev_lines):
-                    wav_rel = line.get("wav_rel_path")
-                    wav_path = (config.state_dir / wav_rel) if wav_rel else None
-                    if not wav_path or not wav_path.is_file():
-                        raise FileNotFoundError(f"Missing voice WAV during render: {wav_rel}")
-                    line_pcm = _decode_full_pcm_s16le_48k_stereo(wav_path)
-                    line_samples = len(line_pcm) // 4
-                    if line_samples <= 0:
-                        continue
-                    voice_dependencies.append(
-                        {
-                            "lineId": line["line_id"],
-                            "takeId": line.get("take_id"),
-                            "cacheKey": line.get("take_cache_key"),
-                            "wavRelPath": wav_rel,
-                            "wavSha": line.get("approved_wav_sha") or sha256_file(wav_path),
-                            "reviewRun": line.get("approval_run"),
-                        }
-                    )
-                    c_start_ms = ((ev_start_sample + written_samples) * 1000) // SAMPLE_RATE_48K
-                    c_end_ms = ((ev_start_sample + written_samples + line_samples) * 1000) // SAMPLE_RATE_48K
-                    cues_out.append(
-                        {
-                            "id": line["line_id"],
-                            "eventId": ev["event_id"],
-                            "startMs": c_start_ms,
-                            "spokenEndMs": c_end_ms,
-                            "hideMs": c_end_ms + 300,
-                            "text": line["display_text"],
-                        }
-                    )
-                    speech_chunks.append(line_pcm)
-                    written_samples += line_samples
-                    pause_s = _line_pause_samples(line, l_i == len(ev_lines) - 1)
-                    if pause_s > 0:
-                        speech_chunks.append(bytes(pause_s * 4))
-                        written_samples += pause_s
-
-                full_speech_pcm = b"".join(speech_chunks)
-                speech_samples = len(full_speech_pcm) // 4
-                if speech_samples <= 0:
-                    continue
-
-                # Determine safe overlap with the immediately following M event (beat-1 vocal protection!)
-                next_ev = active_events[idx + 1] if (idx + 1) < len(active_events) else None
-                overlap_s = 0
-                if next_ev and next_ev["kind"] == "M":
-                    safe_intro_ms = int(next_ev.get("overlap_intro_ms") or 0)
-                    ev_dir = json.loads(ev.get("direction_json") or "{}")
-                    req_overlap_ms = ev_dir.get("requestedOverlapMs")
-                    if safe_intro_ms > 0 and (req_overlap_ms is None or int(req_overlap_ms) > 0):
-                        eff_ms = min(
-                            safe_intro_ms,
-                            int(req_overlap_ms) if req_overlap_ms is not None else min(safe_intro_ms, 2600),
-                        )
-                        overlap_s = min((eff_ms * SAMPLE_RATE_48K) // 1000, speech_samples // 2)
-
-                if overlap_s > 0:
-                    split_byte = (speech_samples - overlap_s) * 4
-                    if split_byte > 0:
-                        proc.stdin.write(full_speech_pcm[:split_byte])
-                    pending_overlap_voice_pcm = full_speech_pcm[split_byte:]
-                    pending_overlap_samples = overlap_s
-                else:
-                    proc.stdin.write(full_speech_pcm)
-
-                ev_start_ms = (ev_start_sample * 1000) // SAMPLE_RATE_48K
-                ev_end_ms = ((ev_start_sample + speech_samples) * 1000) // SAMPLE_RATE_48K
-                hh = (ev_start_ms // 3_600_000) % 24
-                mm = (ev_start_ms // 60_000) % 60
-                ss = (ev_start_ms // 1_000) % 60
-                manifest_events.append(
-                    {
-                        "id": ev["event_id"],
-                        "kind": ev["kind"],
-                        "title": ev["title"],
-                        "subtitle": ev.get("subtitle"),
-                        "stationTime": f"{hh:02d}:{mm:02d}:{ss:02d}",
-                        "startMs": ev_start_ms,
-                        "audioStartMs": ev_start_ms,
-                        "foregroundStartMs": ev_start_ms,
-                        "endMs": ev_end_ms,
-                        "credit": None,
-                        "teaser": ev.get("teaser"),
-                        "isSpecial": bool(ev.get("is_special")),
-                        "spokenLines": [l["display_text"] for l in ev_lines],
-                    }
-                )
-                cursor_samples += speech_samples
-
-        if pending_overlap_voice_pcm:
-            proc.stdin.write(pending_overlap_voice_pcm)
-            pending_overlap_voice_pcm = b""
-            pending_overlap_samples = 0
+        _stream_compiled_clips_to_ffmpeg(compiled_clips, total_compiled_samples, proc.stdin)
 
         proc.stdin.close()
         stderr_out = proc.stderr.read().decode("utf-8", "ignore") if proc.stderr else ""
@@ -1098,6 +1856,7 @@ def render_plan_streaming_m4a(
                     "timezone": config.timezone,
                     "dayStartMs": day_start_ms,
                     "durationMs": actual_dur_ms,
+                    "compiledSamples48k": total_compiled_samples,
                     "sampleRate": actual_sr,
                     "mediaFile": "day.m4a",
                     "etag": etag,
@@ -1107,6 +1866,8 @@ def render_plan_streaming_m4a(
                         "truePeakDbtp": tp,
                     },
                     "voiceDependencies": voice_dependencies,
+                    "mixWindows": mix_windows,
+                    "mixDecisions": mix_decisions,
                     "events": manifest_events,
                 },
                 ensure_ascii=False,

@@ -384,6 +384,22 @@ CREATE TABLE IF NOT EXISTS tts_review_revocations (
     reason TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS music_beds (
+    bed_id TEXT PRIMARY KEY,
+    rel_path TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    duration_samples_48k INTEGER NOT NULL,
+    loop_start_sample INTEGER NOT NULL DEFAULT 0,
+    loop_end_sample INTEGER NOT NULL DEFAULT 0,
+    crossfade_ms INTEGER NOT NULL DEFAULT 200,
+    is_vocal INTEGER NOT NULL DEFAULT 0,
+    approved INTEGER NOT NULL DEFAULT 0,
+    allowed_dayparts_json TEXT NOT NULL DEFAULT '[]',
+    target_duck_db REAL NOT NULL DEFAULT -16.0,
+    version TEXT NOT NULL DEFAULT 'v1',
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_plan_events_day_rev ON plan_events(service_date, revision, seq);
 CREATE INDEX IF NOT EXISTS idx_plan_lines_day_rev ON plan_lines(service_date, revision, event_id, seq);
 CREATE INDEX IF NOT EXISTS idx_play_history_time ON play_history(played_at_ms);
@@ -418,6 +434,14 @@ def init_db(db_path: Path) -> None:
         conn.executescript(SCHEMA_SQL)
         _ensure_column(conn, "plan_events", "budget_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "plan_events", "recording_version_id", "TEXT")
+        _ensure_column(conn, "plan_events", "overlap_outro_ms", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "tracks", "safe_outro_ms", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "tracks", "last_vocal_end_ms", "INTEGER")
+        _ensure_column(conn, "tracks", "safety_reviewed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "tracks", "safety_source", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "tracks", "safety_version", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "pool_members", "safe_outro_ms", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "pool_members", "safety_reviewed", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "plan_lines", "pause_after_ms", "INTEGER NOT NULL DEFAULT 320")
         _ensure_column(conn, "day_plans", "library_snapshot_id", "TEXT")
         _ensure_column(conn, "day_plans", "pool_snapshot_id", "TEXT")
