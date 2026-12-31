@@ -150,7 +150,8 @@ print('OK:', src, meta)
 | **9** | 机械硬盘 NAS 无 SSD 时的 SQLite 性能与安全担心 | SQLite WAL 严禁放在 SMB/NFS 网络盘，但群晖本地 ext4/btrfs 机械硬盘单机低并发完全可承载，且本架构将音频渲染流式写入 `/work` 并原子落盘 `/broadcast`，数据库只在低频元数据/状态机写入 | `/state/radio.sqlite3` 放本地卷（非 SMB/NFS），开启 WAL + `synchronous=NORMAL` + `busy_timeout`，实机 33 分钟渲染与并发 HTTP 播放零锁表 |
 | **10** | Playwright 验证线上主页时 `wait_until="networkidle"` 超时 | 实时电台页会持续预缓冲音频并轮询 `/api/v1/now`，网络不会完全空闲 | 真机页面校验使用 `wait_until="domcontentloaded"` 配合短等待，再检查 `.stage-svg` 命中数为 `0`、`<link rel="preload">` 生效及控制台 `0` 报错 |
 | **11** | `colab exec` 参数报错 `Got unexpected extra argument(s)` | `google-colab-cli 0.8.1` 的 `colab exec` 不接受位置代码字符串，必须传 `-f <script_path>` | 统一使用 `colab exec -s <session> -f <local_script.py> --timeout 600`（`submit.py` 已内置） |
-| **12** | 线上 `r002-aud30` 真机实测性能基线（2026-12-31） | 供后续容量估算参考 | Han960 W8 T4：`setup 38.19s + AR 8.86s + decode 3.95s + write 0.27s = 51.27s` 产出 `63.2s` 有效音频（13 条 WAV，回传 `2.9 MB`）；混音总长 `32:45`（`39.8 MB` M4A），口播有乐覆盖率 `67.03%`，人声叠音 `0` 次 |
+| **12** | `docker compose --profile tts build tts-runner` 卡在 `deb.debian.org` 拉取 `rclone` 索引 | Docker build 阶段不共享代理容器的 `127.0.0.1:7890` 回环代理，国内直连 Debian 官方源易超时 | `Dockerfile` 的 `tts-runner` 阶段新增可选构建参数 `ARG APT_MIRROR=""` 与 `ARG PIP_INDEX_URL=""`（默认走上游官方源）；国内 NAS 构建时传入 `--build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn` 即可秒级完成 |
+| **13** | 线上 `r002-aud30` 真机实测性能基线（2026-12-31） | 供后续容量估算参考 | Han960 W8 T4：`setup 38.19s + AR 8.86s + decode 3.95s + write 0.27s = 51.27s` 产出 `63.2s` 有效音频（13 条 WAV，回传 `2.9 MB`）；混音总长 `32:45`（`39.8 MB` M4A），口播有乐覆盖率 `67.03%`，人声叠音 `0` 次 |
 
 ---
 

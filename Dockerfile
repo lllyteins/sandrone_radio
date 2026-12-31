@@ -57,11 +57,16 @@ CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8713"]
 # Stage 3: Isolated owner-side TTS runner (Colab CLI + Drive OAuth + rclone + private_batch.py)
 # Never inherits the Web :8713 healthcheck; credentials stay strictly on NAS volume.
 FROM runtime AS tts-runner
+ARG APT_MIRROR=""
+ARG PIP_INDEX_URL=""
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -n "${APT_MIRROR}" ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
       rclone \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir \
+    && pip install --no-cache-dir ${PIP_INDEX_URL:+-i "${PIP_INDEX_URL}"} \
       "google-colab-cli==0.8.1" \
       "google-auth>=2.29.0" \
       "scipy>=1.13.0" \
