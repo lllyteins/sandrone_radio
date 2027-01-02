@@ -211,10 +211,10 @@ class RevisionImmutableError(ValueError):
 RADIO_V5_FM_RHYTHM = RhythmConfig(
     version="rhythm-v5-fm",
     short_bridge_sec=22,
-    short_max_han=115,
+    short_max_han=145,
     short_max_lines=4,
-    standard_sec=30,
-    standard_max_han=145,
+    standard_sec=32,
+    standard_max_han=210,
     standard_max_lines=5,
     special_sec=50,
     special_max_han=220,

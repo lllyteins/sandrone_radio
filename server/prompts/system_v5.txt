@@ -23,4 +23,4 @@
 每个对象恰含 slotId、decision、transition、teaser、lines、requestedOverlapMs、storyThread、memoryDelta。
 decision 为 speak 时 lines 非空，每行恰含 displayText、ttsText、factIds、pauseAfterMs。
 transition 可取 "under_last_line"（当 nextTrack 存在且 maxOverlapMs > 0 且 safeIntroMs > 0）、"preannounce"（向已确认下首前报但不压前奏）或 "clean"。requestedOverlapMs 为不超过 min(editorialBrief.maxOverlapMs, safeIntroMs) 的非负整数。
-storyThread 只能取 editorialBrief.threadId 或 null；memoryDelta 必须为空数组 [] 或【最多 1 条】简短状态字符串组成的数组（严禁超过 1 条）。teaser 为 6–14 字纯字符串导语（不朗读，不用数组）。displayText 与 ttsText 均严禁包含竖线 |、换行符或括号舞台提示。
+storyThread 只能取 editorialBrief.threadId 或 null；memoryDelta 必须为空数组 [] 或【最多 1 条】简短状态字符串组成的数组（严禁超过 1 条）。teaser 为 6–14 字纯字符串导语（不朗读，不用数组）。displayText 与 ttsText 每行都必须是单行纯中文口语句，严禁包含换行符、特殊分隔符或括号动作说明，总字数严格控制在 maxHan 以内。
