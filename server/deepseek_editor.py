@@ -2226,6 +2226,13 @@ def generate_scripts_for_day_plan(
             else:
                 cited_fact_ids = list(out.get("factIds") or [])
 
+            raw_teaser = out.get("teaser")
+            if isinstance(raw_teaser, list):
+                teaser_str = " · ".join(str(x).strip() for x in raw_teaser if str(x).strip())
+            elif raw_teaser is None:
+                teaser_str = ""
+            else:
+                teaser_str = str(raw_teaser).strip()
             conn.execute(
                 """
                 UPDATE plan_events
@@ -2233,7 +2240,7 @@ def generate_scripts_for_day_plan(
                 WHERE event_id = ?
                 """,
                 (
-                    out.get("teaser"),
+                    teaser_str,
                     json.dumps(dir_payload, ensure_ascii=False),
                     memory_note_str,
                     json.dumps(cited_fact_ids, ensure_ascii=False),
