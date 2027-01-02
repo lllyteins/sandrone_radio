@@ -643,11 +643,16 @@ def compile_timeline_clips(
                 intro_overlap_s = min(int(pending_intro["overlapSamples"]), track_samples // 2)
                 host_eid_for_intro = str(pending_intro["hostEventId"])
                 intro_duck_gain = float(pending_intro["duckGain"])
-                # Record exact effective overlap back onto host's mixDecision!
+                # Record exact effective overlap back onto host's mixDecision without clobbering compound FM modes!
                 host_md = pending_intro["mixDecision"]
-                host_md["effectiveMs"] = (intro_overlap_s * 1000) // SAMPLE_RATE_48K
+                is_compound = host_md.get("appliedMode") in ("bed_to_intro", "outro_to_intro")
+                eff_intro_ms = (intro_overlap_s * 1000) // SAMPLE_RATE_48K
+                if is_compound:
+                    host_md["introOverlapMs"] = eff_intro_ms
+                else:
+                    host_md["effectiveMs"] = eff_intro_ms
                 if intro_overlap_s <= 0:
-                    host_md["appliedMode"] = "dry"
+                    host_md["appliedMode"] = "bed" if host_md.get("appliedMode") == "bed_to_intro" else ("outro" if host_md.get("appliedMode") == "outro_to_intro" else "dry")
                     host_md["clampOrFallbackReason"] = "music_too_short_for_intro_overlap"
                 elif intro_overlap_s < int(pending_intro["rawRequestedSamples"]):
                     host_md["clampOrFallbackReason"] = host_md["clampOrFallbackReason"] or "clamped_to_safe_or_half_limit"
@@ -659,8 +664,9 @@ def compile_timeline_clips(
                 audio_start = cursor_samples - intro_overlap_s
                 fg_start = cursor_samples
                 audio_end = audio_start + track_samples
-                fade_in_s = min((120 * SAMPLE_RATE_48K) // 1000, max(1, intro_overlap_s // 4))
-                rise_s = min(SAMPLE_RATE_48K, max(1, audio_end - fg_start))
+                # Smooth 600ms swell-in so the incoming track rises naturally under Sandrone's closing sentence!
+                fade_in_s = min((600 * SAMPLE_RATE_48K) // 1000, max(1, intro_overlap_s // 3))
+                rise_s = min((900 * SAMPLE_RATE_48K) // 1000, max(1, audio_end - fg_start))
                 envelope = [
                     {"sample": audio_start, "gain": 0.0, "curve": "scurve"},
                     {"sample": audio_start + fade_in_s, "gain": intro_duck_gain, "curve": "scurve"},
@@ -934,8 +940,8 @@ def compile_timeline_clips(
                 except Exception:
                     req_ov_ms = 0
 
-            # Resolve requested mode
-            if raw_mix_mode in ("dry", "intro", "outro", "bed"):
+            # Resolve requested mode (supports v5 FM compound bridges: bed_to_intro, outro_to_intro)
+            if raw_mix_mode in ("dry", "intro", "outro", "bed", "bed_to_intro", "outro_to_intro"):
                 requested_mode = str(raw_mix_mode)
             elif transition == "clean" or req_ov_ms <= 0:
                 requested_mode = "dry"
@@ -951,8 +957,14 @@ def compile_timeline_clips(
             v_start = cursor_samples
             outro_overlap_s = 0
 
-            # Mode 1: OUTRO (talk over previous audible music's verified safe outro)
-            if requested_mode == "outro":
+            # Mode 1: OUTRO (or leading half of OUTRO_TO_INTRO)
+            if requested_mode in ("outro", "outro_to_intro"):
+                raw_outro_ms = ev_dir.get("outroOverlapMs")
+                eff_req_outro_ms = (
+                    max(0, int(raw_outro_ms))
+                    if (raw_outro_ms is not None and not isinstance(raw_outro_ms, bool))
+                    else req_ov_ms
+                )
                 if (
                     prev_m is None
                     or last_music_entry is None
@@ -961,12 +973,12 @@ def compile_timeline_clips(
                     clamp_reason = "no_audible_previous_music"
                 elif last_music_entry["safeOutroMs"] <= 0:
                     clamp_reason = "no_verified_safe_outro"
-                elif req_ov_ms <= 0:
+                elif eff_req_outro_ms <= 0:
                     clamp_reason = "requested_overlap_zero"
                 else:
                     safe_out_s = (last_music_entry["safeOutroMs"] * SAMPLE_RATE_48K) // 1000
-                    req_out_s = (req_ov_ms * SAMPLE_RATE_48K) // 1000
-                    cap_s = min(safe_out_s, last_music_entry["trackSamples"] // 2, speech_samples)
+                    req_out_s = (eff_req_outro_ms * SAMPLE_RATE_48K) // 1000
+                    cap_s = min(safe_out_s, last_music_entry["trackSamples"] // 2, speech_samples // 2 if requested_mode == "outro_to_intro" else speech_samples)
                     outro_overlap_s = min(req_out_s, cap_s)
                     if outro_overlap_s > 0:
                         applied_mode = "outro"
@@ -1052,83 +1064,27 @@ def compile_timeline_clips(
                 )
                 offset_in_slot += ls + lr["pauseSamples"]
 
-            # Mode 2: BED (continuous approved instrumental bed across entire speech + inter-line pauses)
-            if requested_mode == "bed":
-                bed_row, bed_path, bed_err = _resolve_approved_bed(
-                    approved_beds, config, ev_dir, str(ev.get("daypart") or "night")
+            # Pre-compute incoming intro overlap for intro / bed_to_intro / outro_to_intro
+            computed_intro_overlap_s = 0
+            computed_intro_raw_req_s = 0
+            intro_clamp_note: str | None = None
+            if requested_mode in ("intro", "bed_to_intro", "outro_to_intro"):
+                raw_intro_ms = ev_dir.get("introOverlapMs")
+                eff_req_intro_ms = (
+                    max(0, int(raw_intro_ms))
+                    if (raw_intro_ms is not None and not isinstance(raw_intro_ms, bool))
+                    else req_ov_ms
                 )
-                if bed_row is None or bed_path is None:
-                    if ev_dir.get("promisesBedPlaying"):
-                        raise PreflightBlockedError(
-                            [f"Slot {ev['event_id']} script promises active bed but {bed_err}"]
-                        )
-                    applied_mode = "dry"
-                    clamp_reason = bed_err or "no_approved_bed"
-                else:
-                    applied_mode = "bed"
-                    effective_ms = (speech_samples * 1000) // SAMPLE_RATE_48K
-                    source_version = f"{bed_row['bed_id']}:{bed_row['version']}:{str(bed_row['content_hash'])[:12]}"
-                    bed_duck_db = float(ev_dir.get("bedDuckDb", bed_row.get("target_duck_db", -16.0)))
-                    bed_duck_gain = _db_to_gain(bed_duck_db)
-                    fade_in_s = min((180 * SAMPLE_RATE_48K) // 1000, max(1, speech_samples // 8))
-                    fade_out_s = min((250 * SAMPLE_RATE_48K) // 1000, max(1, speech_samples // 8))
-                    clips.append(
-                        {
-                            "clipId": _next_clip_id("bed", ev["event_id"]),
-                            "role": "bed",
-                            "eventId": ev["event_id"],
-                            "foregroundEventId": None,
-                            "sourcePath": str(bed_path),
-                            "sourceId": str(bed_row["bed_id"]),
-                            "sourceVersion": source_version,
-                            "sourceInSample": 0,
-                            "startSample": v_start,
-                            "endSample": v_end,
-                            "loop": True,
-                            "loopStartSample": int(bed_row.get("loop_start_sample") or 0),
-                            "loopEndSample": int(bed_row.get("loop_end_sample") or 0),
-                            "crossfadeSamples": (int(bed_row.get("crossfade_ms") or 200) * SAMPLE_RATE_48K) // 1000,
-                            # Constant gain across ALL speech lines & inter-line pauses -> ZERO pumping!
-                            "gainEnvelope": [
-                                {"sample": v_start, "gain": 0.0, "curve": "scurve"},
-                                {"sample": v_start + fade_in_s, "gain": bed_duck_gain, "curve": "scurve"},
-                                {"sample": v_end - fade_out_s, "gain": bed_duck_gain, "curve": "hold"},
-                                {"sample": v_end, "gain": 0.0, "curve": "scurve"},
-                            ],
-                        }
-                    )
-                    mix_windows.append(
-                        {
-                            "mode": "bed",
-                            "startMs": (v_start * 1000) // SAMPLE_RATE_48K,
-                            "endMs": (v_end * 1000) // SAMPLE_RATE_48K,
-                            "hostId": ev["event_id"],
-                            "musicId": None,
-                            "bedId": str(bed_row["bed_id"]),
-                        }
-                    )
-
-            # Mode 3: INTRO (prepare overlap onto immediately following audible M event; never combined with outro/bed)
-            host_mix_decision = {
-                "eventId": ev["event_id"],
-                "kind": ev["kind"],
-                "requestedMode": requested_mode,
-                "appliedMode": applied_mode,
-                "requestedMs": req_ov_ms if requested_mode in ("intro", "outro") else (
-                    (speech_samples * 1000) // SAMPLE_RATE_48K if requested_mode == "bed" else 0
-                ),
-                "effectiveMs": effective_ms,
-                "sourceVersion": source_version,
-                "clampOrFallbackReason": clamp_reason,
-            }
-
-            if requested_mode == "intro":
                 if next_m is None:
-                    host_mix_decision["clampOrFallbackReason"] = "no_audible_next_music"
-                elif transition == "clean":
-                    host_mix_decision["clampOrFallbackReason"] = "transition_clean_forbids_overlap"
+                    intro_clamp_note = "no_audible_next_music"
+                elif requested_mode == "intro" and transition == "clean":
+                    intro_clamp_note = "transition_clean_forbids_overlap"
                 else:
                     safe_intro_ms = int(next_m.get("overlap_intro_ms") or 0)
+                    if safe_intro_ms <= 0:
+                        tr_n = tracks_by_id.get(next_m["track_id"]) or {}
+                        if int(tr_n.get("safety_reviewed") or 0) == 1:
+                            safe_intro_ms = int(tr_n.get("intro_safe_ms") or 0)
                     brief_cap_ms = (
                         int(ev_brief["maxOverlapMs"])
                         if ("maxOverlapMs" in ev_brief and ev_brief["maxOverlapMs"] is not None)
@@ -1136,30 +1092,145 @@ def compile_timeline_clips(
                     )
                     eff_cap_ms = min(safe_intro_ms, brief_cap_ms) if ev_brief else safe_intro_ms
                     if eff_cap_ms <= 0:
-                        host_mix_decision["clampOrFallbackReason"] = "safe_intro_or_brief_cap_zero"
-                    elif req_ov_ms <= 0:
-                        host_mix_decision["clampOrFallbackReason"] = "requested_overlap_zero"
+                        intro_clamp_note = "safe_intro_or_brief_cap_zero"
+                    elif eff_req_intro_ms <= 0:
+                        intro_clamp_note = "requested_overlap_zero"
                     else:
-                        raw_req_s = (req_ov_ms * SAMPLE_RATE_48K) // 1000
-                        cap_s = min((eff_cap_ms * SAMPLE_RATE_48K) // 1000, speech_samples // 2)
-                        overlap_s = min(raw_req_s, cap_s)
-                        if overlap_s > 0:
-                            host_mix_decision["appliedMode"] = "intro"
-                            host_mix_decision["effectiveMs"] = (overlap_s * 1000) // SAMPLE_RATE_48K
-                            tr_n = tracks_by_id.get(next_m["track_id"]) or {}
-                            host_mix_decision["sourceVersion"] = str(tr_n.get("content_hash") or "")
-                            if overlap_s < raw_req_s:
-                                host_mix_decision["clampOrFallbackReason"] = "clamped_to_safe_intro_or_half_speech"
-                            pending_intro = {
-                                "hostEventId": ev["event_id"],
-                                "nextMusicEventId": next_m["event_id"],
-                                "overlapSamples": overlap_s,
-                                "rawRequestedSamples": raw_req_s,
-                                "duckGain": _db_to_gain(float(ev_dir.get("duckDb", -12.0))),
-                                "mixDecision": host_mix_decision,
+                        computed_intro_raw_req_s = (eff_req_intro_ms * SAMPLE_RATE_48K) // 1000
+                        max_intro_s = min((eff_cap_ms * SAMPLE_RATE_48K) // 1000, speech_samples // 2)
+                        computed_intro_overlap_s = min(computed_intro_raw_req_s, max_intro_s)
+                        if computed_intro_overlap_s <= 0:
+                            intro_clamp_note = "speech_too_short_for_overlap"
+                        elif computed_intro_overlap_s < computed_intro_raw_req_s:
+                            intro_clamp_note = "clamped_to_safe_intro_or_half_speech"
+
+            # Mode 2: BED (pure bed, bed_to_intro, or optional middle bridge inside long outro_to_intro)
+            bed_applied = False
+            if requested_mode in ("bed", "bed_to_intro") or (
+                requested_mode == "outro_to_intro"
+                and (v_end - computed_intro_overlap_s) - (v_start + outro_overlap_s) > (2 * SAMPLE_RATE_48K)
+            ):
+                bed_row, bed_path, bed_err = _resolve_approved_bed(
+                    approved_beds, config, ev_dir, str(ev.get("daypart") or "night")
+                )
+                if bed_row is None or bed_path is None:
+                    if requested_mode in ("bed", "bed_to_intro") and ev_dir.get("promisesBedPlaying"):
+                        raise PreflightBlockedError(
+                            [f"Slot {ev['event_id']} script promises active bed but {bed_err}"]
+                        )
+                    if requested_mode == "bed":
+                        applied_mode = "dry"
+                        clamp_reason = bed_err or "no_approved_bed"
+                else:
+                    bed_applied = True
+                    bed_source_ver = f"{bed_row['bed_id']}:{bed_row['version']}:{str(bed_row['content_hash'])[:12]}"
+                    bed_duck_db = float(ev_dir.get("bedDuckDb", bed_row.get("target_duck_db", -17.0)))
+                    bed_duck_gain = _db_to_gain(bed_duck_db)
+
+                    if requested_mode == "outro_to_intro" and outro_overlap_s > 0:
+                        # Crossfade bed IN as previous music outro ends!
+                        bed_start = max(v_start, v_start + outro_overlap_s - (800 * SAMPLE_RATE_48K) // 1000)
+                        fade_in_s = (900 * SAMPLE_RATE_48K) // 1000
+                    else:
+                        bed_start = v_start
+                        fade_in_s = min((220 * SAMPLE_RATE_48K) // 1000, max(1, speech_samples // 8))
+
+                    if computed_intro_overlap_s > 0 and requested_mode in ("bed_to_intro", "outro_to_intro"):
+                        # Smoothly crossfade bed OUT as next song's intro swells in under Sandrone's closing sentence!
+                        intro_entry = v_end - computed_intro_overlap_s
+                        xfade_out_s = min((1200 * SAMPLE_RATE_48K) // 1000, max(1, computed_intro_overlap_s // 2))
+                        bed_end = min(v_end, intro_entry + xfade_out_s)
+                        fade_out_s = xfade_out_s
+                    else:
+                        bed_end = v_end
+                        fade_out_s = min((350 * SAMPLE_RATE_48K) // 1000, max(1, (bed_end - bed_start) // 8))
+
+                    if bed_end - bed_start > (fade_in_s + fade_out_s + 240):
+                        clips.append(
+                            {
+                                "clipId": _next_clip_id("bed", ev["event_id"]),
+                                "role": "bed",
+                                "eventId": ev["event_id"],
+                                "foregroundEventId": None,
+                                "sourcePath": str(bed_path),
+                                "sourceId": str(bed_row["bed_id"]),
+                                "sourceVersion": bed_source_ver,
+                                "sourceInSample": 0,
+                                "startSample": bed_start,
+                                "endSample": bed_end,
+                                "loop": True,
+                                "loopStartSample": int(bed_row.get("loop_start_sample") or 0),
+                                "loopEndSample": int(bed_row.get("loop_end_sample") or 0),
+                                "crossfadeSamples": (int(bed_row.get("crossfade_ms") or 200) * SAMPLE_RATE_48K) // 1000,
+                                # Constant gain across speech & inter-line pauses -> ZERO pumping!
+                                "gainEnvelope": [
+                                    {"sample": bed_start, "gain": 0.0, "curve": "scurve"},
+                                    {"sample": bed_start + fade_in_s, "gain": bed_duck_gain, "curve": "scurve"},
+                                    {"sample": bed_end - fade_out_s, "gain": bed_duck_gain, "curve": "hold"},
+                                    {"sample": bed_end, "gain": 0.0, "curve": "scurve"},
+                                ],
                             }
-                        else:
-                            host_mix_decision["clampOrFallbackReason"] = "speech_too_short_for_overlap"
+                        )
+                        mix_windows.append(
+                            {
+                                "mode": "bed",
+                                "startMs": (bed_start * 1000) // SAMPLE_RATE_48K,
+                                "endMs": (bed_end * 1000) // SAMPLE_RATE_48K,
+                                "hostId": ev["event_id"],
+                                "musicId": None,
+                                "bedId": str(bed_row["bed_id"]),
+                            }
+                        )
+                        if requested_mode in ("bed", "bed_to_intro"):
+                            applied_mode = "bed"
+                            effective_ms = ((bed_end - bed_start) * 1000) // SAMPLE_RATE_48K
+                            source_version = bed_source_ver
+
+            # Mode 3: INTRO (standalone intro, trailing half of bed_to_intro, or trailing half of outro_to_intro)
+            host_mix_decision = {
+                "eventId": ev["event_id"],
+                "kind": ev["kind"],
+                "requestedMode": requested_mode,
+                "appliedMode": applied_mode,
+                "requestedMs": req_ov_ms if requested_mode in ("intro", "outro") else (
+                    (speech_samples * 1000) // SAMPLE_RATE_48K if requested_mode in ("bed", "bed_to_intro", "outro_to_intro") else 0
+                ),
+                "effectiveMs": effective_ms,
+                "sourceVersion": source_version,
+                "clampOrFallbackReason": clamp_reason,
+            }
+
+            if requested_mode in ("intro", "bed_to_intro", "outro_to_intro"):
+                if computed_intro_overlap_s > 0 and next_m is not None:
+                    tr_n = tracks_by_id.get(next_m["track_id"]) or {}
+                    if requested_mode == "intro":
+                        host_mix_decision["appliedMode"] = "intro"
+                        host_mix_decision["effectiveMs"] = (computed_intro_overlap_s * 1000) // SAMPLE_RATE_48K
+                        host_mix_decision["sourceVersion"] = str(tr_n.get("content_hash") or "")
+                        host_mix_decision["clampOrFallbackReason"] = intro_clamp_note
+                    elif requested_mode == "bed_to_intro":
+                        host_mix_decision["appliedMode"] = "bed_to_intro" if bed_applied else "intro"
+                        host_mix_decision["effectiveMs"] = (speech_samples * 1000) // SAMPLE_RATE_48K if bed_applied else (computed_intro_overlap_s * 1000) // SAMPLE_RATE_48K
+                        host_mix_decision["introOverlapMs"] = (computed_intro_overlap_s * 1000) // SAMPLE_RATE_48K
+                        host_mix_decision["clampOrFallbackReason"] = intro_clamp_note
+                    else:  # outro_to_intro
+                        host_mix_decision["appliedMode"] = "outro_to_intro" if outro_overlap_s > 0 else ("bed_to_intro" if bed_applied else "intro")
+                        host_mix_decision["introOverlapMs"] = (computed_intro_overlap_s * 1000) // SAMPLE_RATE_48K
+                        host_mix_decision["outroOverlapMs"] = (outro_overlap_s * 1000) // SAMPLE_RATE_48K
+                        host_mix_decision["effectiveMs"] = (speech_samples * 1000) // SAMPLE_RATE_48K if bed_applied else ((outro_overlap_s + computed_intro_overlap_s) * 1000) // SAMPLE_RATE_48K
+                        host_mix_decision["clampOrFallbackReason"] = intro_clamp_note or clamp_reason
+                    pending_intro = {
+                        "hostEventId": ev["event_id"],
+                        "nextMusicEventId": next_m["event_id"],
+                        "overlapSamples": computed_intro_overlap_s,
+                        "rawRequestedSamples": computed_intro_raw_req_s,
+                        "duckGain": _db_to_gain(float(ev_dir.get("duckDb", -12.0))),
+                        "mixDecision": host_mix_decision,
+                    }
+                elif requested_mode == "intro":
+                    host_mix_decision["clampOrFallbackReason"] = intro_clamp_note
+                elif requested_mode == "bed_to_intro" and intro_clamp_note:
+                    host_mix_decision["clampOrFallbackReason"] = f"bed_only_fallback:{intro_clamp_note}"
 
             mix_decisions.append(host_mix_decision)
 
