@@ -207,24 +207,25 @@ class RevisionImmutableError(ValueError):
     """Raised when attempting to overwrite an existing revision with changed inputs or non-draft status."""
 
 
-# Real FM Radio v5 cadence preset: ~every 2 tracks (20-35s per transition, 3-5 natural sentences)
+# Real FM Radio v5.1 cadence preset: spoken bridge between EVERY adjacent pair of tracks,
+# alternating crisp short bridges (12-18s) and rich themed chats (22-34s), single-shot whole-paragraph TTS!
 RADIO_V5_FM_RHYTHM = RhythmConfig(
-    version="rhythm-v5-fm",
-    short_bridge_sec=22,
-    short_max_han=145,
-    short_max_lines=4,
-    standard_sec=32,
-    standard_max_han=210,
-    standard_max_lines=5,
-    special_sec=50,
+    version="rhythm-v5.1-fm-every-track",
+    short_bridge_sec=16,
+    short_max_han=105,
+    short_max_lines=1,
+    standard_sec=28,
+    standard_max_han=195,
+    standard_max_lines=1,
+    special_sec=45,
     special_max_han=220,
-    special_max_lines=8,
-    standard_share=0.55,
-    max_quiet_gap_day_sec=8 * 60,
-    max_quiet_gap_late_night_sec=12 * 60,
-    min_gap_between_talk_sec=180,
-    head_target_max_sec=6 * 60,
-    tail_target_max_sec=8 * 60,
+    special_max_lines=1,
+    standard_share=0.50,
+    max_quiet_gap_day_sec=5 * 60,
+    max_quiet_gap_late_night_sec=6 * 60,
+    min_gap_between_talk_sec=90,
+    head_target_max_sec=4 * 60,
+    tail_target_max_sec=5 * 60,
 )
 
 

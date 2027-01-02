@@ -387,3 +387,35 @@ def test_v5_editorial_daily_context_binding_and_fm_compound_mixing(tmp_path: Pat
     res = render_plan_streaming_m4a(cfg, day, rev, min_free_mb=64, broadcast_tier="production", allow_short_test=True)
     assert res.media_path.is_file()
     assert res.true_peak_dbtp <= -1.0, f"alimiter should enforce true_peak <= -1.0 dBTP, got {res.true_peak_dbtp}"
+
+
+def test_v5_1_whole_paragraph_han960_and_every_track_rhythm() -> None:
+    import py_compile
+    from server.scheduler import RADIO_V5_FM_RHYTHM
+    from tools.tts.han960_adapter import plan_han960_clauses
+
+    # 1. Whole-paragraph mode keeps a full 170-char paragraph (with quoted English title) as ONE single continuous utterance
+    paragraph = (
+        "现在上海窗外已经跌到零下一度了，风把玻璃吹得轻轻作响。"
+        "刚才去茶室拿温水，顺手替哥伦比娅把她放凉的红茶换了一壶。"
+        "一百多年前的今天，天文学家还在为不存在的行星争论不休，人类总喜欢在冬夜里给未知起名字。"
+        "既然都这个点还没睡，就接着听下一首《Heartbreaking Reality》，让弦乐慢慢铺开吧。"
+    )
+    clauses_whole = plan_han960_clauses("R4-L01-L01", paragraph, whole_paragraph=True)
+    assert len(clauses_whole) == 1
+    assert clauses_whole[0]["lang"] == "zh"
+    assert clauses_whole[0]["text"] == paragraph
+
+    # Legacy default mode still splits quoted foreign titles (backwards compatible for Issue #2 F)
+    clauses_legacy = plan_han960_clauses("R4-L01-L01", paragraph, whole_paragraph=False)
+    assert len(clauses_legacy) > 1
+
+    # 2. v5.1 FM rhythm enforces single-line whole-paragraph slots and tight max gap
+    assert RADIO_V5_FM_RHYTHM.short_max_lines == 1
+    assert RADIO_V5_FM_RHYTHM.standard_max_lines == 1
+    assert RADIO_V5_FM_RHYTHM.max_quiet_gap_day_sec <= 300
+
+    # 3. tools/tts/han960/multi.py compiles cleanly
+    multi_py = Path(__file__).resolve().parent.parent / "tools" / "tts" / "han960" / "multi.py"
+    py_compile.compile(str(multi_py), doraise=True)
+
