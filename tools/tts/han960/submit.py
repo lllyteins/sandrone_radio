@@ -9,7 +9,7 @@ except ImportError:
 ROOT = Path(__file__).resolve().parent
 CHUNK = 12<<20
 REMOTE = '''
-import hashlib, json, shutil, subprocess, sys, urllib.request, zipfile
+import hashlib, json, shutil, subprocess, sys, urllib.error, urllib.request, zipfile
 from pathlib import Path
 base = Path("/content")
 work = base/"one"
@@ -39,16 +39,27 @@ if pull_cfg.exists():
         tok = spec["token"]
         exp_sha = spec["sha256"]
         url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
-        h_dl = hashlib.sha256()
+        import time as _time
         vpath = work/"voice.zip"
-        with urllib.request.urlopen(req, timeout=300) as resp, vpath.open("xb") as out_f:
-            while True:
-                buf = resp.read(4 << 20)
-                if not buf:
-                    break
-                h_dl.update(buf)
-                out_f.write(buf)
+        for _att in range(4):
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+            h_dl = hashlib.sha256()
+            if vpath.exists():
+                vpath.unlink()
+            try:
+                with urllib.request.urlopen(req, timeout=300) as resp, vpath.open("xb") as out_f:
+                    while True:
+                        buf = resp.read(4 << 20)
+                        if not buf:
+                            break
+                        h_dl.update(buf)
+                        out_f.write(buf)
+                break
+            except urllib.error.HTTPError as _e:
+                if _e.code in (403, 429, 500, 502, 503) and _att < 3:
+                    _time.sleep(3.0 * (_att + 1))
+                    continue
+                raise
         if h_dl.hexdigest() != exp_sha:
             raise ValueError("cloud drive voice.zip sha256 mismatch")
     finally:
