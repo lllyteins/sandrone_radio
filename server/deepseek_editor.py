@@ -22,6 +22,8 @@ SYSTEM_PROMPT_V2_PATH = PROMPTS_DIR / "system_v2.txt"
 SYSTEM_PROMPT_V3_PATH = PROMPTS_DIR / "system_v3.txt"
 SYSTEM_PROMPT_V4_PATH = PROMPTS_DIR / "system_v4.txt"
 PLAN_DAY_PROMPT_V4_PATH = PROMPTS_DIR / "plan_day_v4.txt"
+SYSTEM_PROMPT_V5_PATH = PROMPTS_DIR / "system_v5.txt"
+PLAN_DAY_PROMPT_V5_PATH = PROMPTS_DIR / "plan_day_v5.txt"
 
 VALIDATOR_VERSION = "v4.2"
 PLANNER_VERSION = "plan_day_v4.1"
@@ -51,7 +53,7 @@ ALLOWED_SLOT_KEYS = {
     "storyThread",
     "memoryDelta",
 }
-ALLOWED_MIX_MODES = {"dry", "intro", "outro", "bed"}
+ALLOWED_MIX_MODES = {"dry", "intro", "outro", "bed", "bed_to_intro", "outro_to_intro"}
 ALLOWED_LINE_KEYS = {"displayText", "ttsText", "factIds", "pauseAfterMs"}
 BANNED_CLICHES = ("各位听众大家好", "接下来让我们", "亲爱的听众朋友", "欢迎收听本台直播")
 STAGE_DIRECTION_RE = re.compile(r"[\[\]〔〕【】]|（[^）]{1,12}）|\(\d+[:：]\d+\)")
@@ -1480,6 +1482,14 @@ def _resolve_slot_dependencies(
     return s_copy
 
 
+def load_system_prompt_v5() -> str:
+    return SYSTEM_PROMPT_V5_PATH.read_text(encoding="utf-8")
+
+
+def load_plan_day_prompt_v5() -> str:
+    return PLAN_DAY_PROMPT_V5_PATH.read_text(encoding="utf-8")
+
+
 def generate_scripts_for_day_plan(
     db_path: Path,
     service_date: str,
@@ -1490,9 +1500,11 @@ def generate_scripts_for_day_plan(
     only_failed_slots: bool = False,
     plan_provider_fn: ProviderCallable | None = None,
     auto_editorial_sheet: bool = True,
+    prompt_version: str = "v4",
+    daily_context: dict[str, Any] | None = None,
 ) -> ScriptGenerationReport:
     """
-    Generate & validate time-aware radio scripts using Editorial v4 (plan_day_v4 + system_v4):
+    Generate & validate time-aware radio scripts using Editorial v4 or v5 (real-time FM showrunner):
     - Automatically ensures a frozen daily editorialSheet before scripting (shared by CLI & Worker).
     - Batches strictly within a single daypart, <= 60-min window, AND splits at `requires`
       dependency boundaries & voiced checkpoints (C3 #1 & #2).
@@ -1500,15 +1512,18 @@ def generate_scripts_for_day_plan(
       voiced events NEVER leak memory back into earlier slots (C3 #2).
     - Canonical batch cache key binds provider, model, generation config, BOTH prompt SHAs,
       validator version, editorialSheet hash, exact prior state, facts, neighbors & budgets (C3 #3).
+    - When prompt_version='v5' or daily_context is supplied, uses system_v5.txt and binds verified
+      daily_context facts (live weather, curated RSS light news, On-This-Day) + NCM listener notes!
     - NEVER deletes already-voiced plan_lines or overwrites plan_events.budget_json on rerun!
     """
     init_db(db_path)
     cfg = load_deepseek_config()
-    system_prompt = load_system_prompt_v4()
-    plan_prompt = load_plan_day_prompt_v4()
+    use_v5 = (prompt_version in ("v5", "system_v5")) or (daily_context is not None)
+    system_prompt = load_system_prompt_v5() if use_v5 else load_system_prompt_v4()
+    plan_prompt = load_plan_day_prompt_v5() if use_v5 else load_plan_day_prompt_v4()
     sys_prompt_sha = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:16]
     plan_prompt_sha = hashlib.sha256(plan_prompt.encode("utf-8")).hexdigest()[:16]
-    prompt_version = "system_v4"
+    prompt_version = "system_v5" if use_v5 else "system_v4"
 
     if provider_fn is None:
         if cfg.provider == "deepseek":
@@ -1715,6 +1730,12 @@ def generate_scripts_for_day_plan(
                             seen_fids.add(f["id"])
                             bound_fact_ids.append(f["id"])
 
+            # Bind today's verified daily_context facts (live weather, curated RSS news, On-This-Day)
+            for dc_f in facts_by_scope.get(service_date, []):
+                if dc_f.get("scope_kind") == "daily_context" and dc_f["fact_id"] not in seen_fids:
+                    seen_fids.add(dc_f["fact_id"])
+                    bound_fact_ids.append(dc_f["fact_id"])
+
             matched_music_details = [
                 f"{mf['fieldName']}: {mf['value']} ({mf['scopeKind']})" for mf in bound_music_facts
             ] + legacy_matched_details
@@ -1743,6 +1764,8 @@ def generate_scripts_for_day_plan(
                 "pairVerified": eff_pair_verified,
                 "maxOverlapMs": max(0, eff_max_overlap),
             }
+            if raw_brief.get("hookType"):
+                editorial_brief["hookType"] = str(raw_brief["hookType"])
             if raw_brief.get("beat"):
                 editorial_brief["beat"] = str(raw_brief["beat"])
             if raw_brief.get("standaloneFallback"):
@@ -2042,6 +2065,8 @@ def generate_scripts_for_day_plan(
                 "avoidOpenings": avoid_openings[-8:],
                 "slots": enriched_batch,
             }
+            if daily_context is not None:
+                payload["dailyContext"] = daily_context
 
             api_requests_count += 1
             raw, finish_reason = provider_fn(system_prompt, payload, None)

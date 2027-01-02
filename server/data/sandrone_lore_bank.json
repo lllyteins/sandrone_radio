@@ -1,0 +1,102 @@
+[
+  {
+    "id": "lore-columbina-teatime-01",
+    "characters": ["哥伦比娅", "桑多涅"],
+    "category": "teatime",
+    "mood": ["gentle", "quiet", "nostalgic", "dreamy"],
+    "dayparts": ["afternoon", "evening", "night", "late_night"],
+    "summary": "下午茶会时哥伦比娅突然晃进工坊，把红茶放凉了也不喝，只顾着听桑多涅新修好的发条八音盒哼一段跑调的副歌。",
+    "callbackSummary": "茶会散场后才发现哥伦比娅把她那枚银茶匙留在了八音盒盖子上，大概是下次还想顺路再来听的借口。",
+    "toneHint": "桑多涅表面嫌她不按规矩喝茶、哼调子也不准，实际上顺手把那段发条多上了两圈。"
+  },
+  {
+    "id": "lore-columbina-gear-02",
+    "characters": ["哥伦比娅", "桑多涅"],
+    "category": "workshop_visit",
+    "mood": ["whimsical", "calm", "wistful"],
+    "dayparts": ["morning", "afternoon", "night"],
+    "summary": "哥伦比娅顺路来工坊借东西，偏偏挑中桌角一颗最不值钱的黄铜小齿轮，拿在手里转了半天问它像不像冬天的雪花。",
+    "callbackSummary": "刚才收拾台面，看见那颗黄铜小齿轮被规规矩矩放回盒子里，旁边多了一片不知道从哪儿摘来的干花瓣。",
+    "toneHint": "桑多涅吐槽机械零件和花瓣毫无工程逻辑，却没把那片花瓣扫进废料桶。"
+  },
+  {
+    "id": "lore-teatime-arlecchino-03",
+    "characters": ["阿蕾奇诺", "桑多涅", "哥伦比娅"],
+    "category": "teatime",
+    "mood": ["warm", "poised", "evening", "reflective"],
+    "dayparts": ["afternoon", "evening", "night"],
+    "summary": "今天的下午茶会难得凑齐了几位同僚，阿蕾奇诺带了一盒烤得火候极准的杏仁酥，茶还没泡开，哥伦比娅就已经先把最酥的一块分给了旁边发呆的小鸟。",
+    "callbackSummary": "散场时阿蕾奇诺顺手留了半罐烟熏红茶在工坊，这会儿夜里泡开，比白天的甜点更配安静的弦乐。",
+    "toneHint": "略带克制的同僚默契，不煽情，像日常随口聊起的午后琐事。"
+  },
+  {
+    "id": "lore-pulonia-record-04",
+    "characters": ["普隆尼亚", "桑多涅"],
+    "category": "workshop_daily",
+    "mood": ["cozy", "steady", "night", "winter"],
+    "dayparts": ["evening", "night", "late_night"],
+    "summary": "让普隆尼亚把窗边的老式留声机擦一遍，结果它动作太认真，把唱针配重擦偏了两毫克，害桑多涅重新校准了十分钟。",
+    "callbackSummary": "重新校完唱针配重后再听，底噪居然比平时轻了一截——看来普隆尼亚那两下虽然笨拙，倒也没白费力气。",
+    "toneHint": "嘴硬吐槽机械管家，实则很放心把琐事交给它。"
+  },
+  {
+    "id": "lore-pulonia-tea-05",
+    "characters": ["普隆尼亚", "桑多涅"],
+    "category": "workshop_daily",
+    "mood": ["warm", "quiet", "winter", "late_night"],
+    "dayparts": ["morning", "evening", "night", "late_night"],
+    "summary": "天冷下来后，普隆尼亚每天准点端来的热红茶总是多加半勺蜂蜜，问它谁改的配比，它只把托盘放下就退回阴影里。",
+    "callbackSummary": "喝到杯底才想起来，上周某天咳了两声被它听见了——自律机偶记这种无关紧要的数据倒是比图纸还牢。",
+    "toneHint": "淡淡的温暖与傲娇克制，极适合深夜降温天。"
+  },
+  {
+    "id": "lore-columbina-singing-06",
+    "characters": ["哥伦比娅", "桑多涅"],
+    "category": "music_moment",
+    "mood": ["ethereal", "melancholic", "piano", "strings"],
+    "dayparts": ["afternoon", "evening", "night", "late_night"],
+    "summary": "试音的时候哥伦比娅靠在门框边听了一会儿，突然说这段旋律像下雪天踩在结冰的湖面上，说完连门都没关严就飘走了。",
+    "callbackSummary": "顺手替她把门合上时才发现，门外走廊的风确实冷得像结了冰，怪不得她刚才缩着袖子。",
+    "toneHint": "自然引出空灵、清冷或钢琴/弦乐气质的曲目。"
+  },
+  {
+    "id": "lore-fontaine-clockwork-07",
+    "characters": ["桑多涅"],
+    "category": "craft_note",
+    "mood": ["focused", "melodic", "bittersweet"],
+    "dayparts": ["morning", "noon", "afternoon", "evening", "night"],
+    "summary": "拆修一台从枫丹收来的旧打孔纸带音乐盒，里头有两枚齿牙磨平了，原本该停半拍的地方硬生生滑过去，倒意外听出一点匆忙的温柔。",
+    "callbackSummary": "最后没把那两枚齿牙全换新，只修平了毛刺——有些旧东西留着一点磨损，比出厂时更好听。",
+    "toneHint": "工坊机械学者的审美视角，容易桥接到怀旧或节奏克制的曲目。"
+  },
+  {
+    "id": "lore-nodkrai-night-08",
+    "characters": ["桑多涅"],
+    "category": "workshop_daily",
+    "mood": ["late_night", "quiet", "reflective", "solitude"],
+    "dayparts": ["night", "late_night"],
+    "summary": "夜深以后工坊里只剩校准钟摆的滴答声和蒸汽管偶尔轻响，这种时候反而最适合把白天挑出来的唱片一张张放完。",
+    "callbackSummary": "钟摆刚过整点，窗外风声也矮下去半截，今晚的播音台算是彻底安静下来了。",
+    "toneHint": "营造真实深夜播音间的临场感，但不堆砌道具清单。"
+  },
+  {
+    "id": "lore-teatime-list-09",
+    "characters": ["哥伦比娅", "桑多涅"],
+    "category": "teatime",
+    "mood": ["light", "playful", "warm"],
+    "dayparts": ["noon", "afternoon", "evening"],
+    "summary": "下午茶桌上哥伦比娅顺手在桑多涅的选曲草稿背面画了三只歪歪扭扭的小鸟，刚好把原本排在中间的一首快歌给遮住了。",
+    "callbackSummary": "晚上重新整理节目单，干脆顺着她涂鸦的顺序把几首慢歌排在了一起——就当是今天茶会附赠的临时编排。",
+    "toneHint": "轻松有趣的小插曲，顺滑过渡到慢板或柔和曲目。"
+  },
+  {
+    "id": "lore-workshop-radio-10",
+    "characters": ["桑多涅"],
+    "category": "craft_note",
+    "mood": ["technical", "calm", "evening", "night"],
+    "dayparts": ["morning", "afternoon", "evening", "night", "late_night"],
+    "summary": "给播音台的真空管换了一对新电容，开机预热的时候发出极轻的一声嗡鸣，像老朋友清了清嗓子准备讲故事。",
+    "callbackSummary": "听了两首歌下来，中频暖了不少，看来这趟折腾没有白费。",
+    "toneHint": "有声效与电台设备质感，自然衔接歌曲音色。"
+  }
+]

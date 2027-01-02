@@ -207,6 +207,27 @@ class RevisionImmutableError(ValueError):
     """Raised when attempting to overwrite an existing revision with changed inputs or non-draft status."""
 
 
+# Real FM Radio v5 cadence preset: ~every 2 tracks (20-35s per transition, 3-5 natural sentences)
+RADIO_V5_FM_RHYTHM = RhythmConfig(
+    version="rhythm-v5-fm",
+    short_bridge_sec=22,
+    short_max_han=115,
+    short_max_lines=4,
+    standard_sec=30,
+    standard_max_han=145,
+    standard_max_lines=5,
+    special_sec=50,
+    special_max_han=220,
+    special_max_lines=8,
+    standard_share=0.55,
+    max_quiet_gap_day_sec=8 * 60,
+    max_quiet_gap_late_night_sec=12 * 60,
+    min_gap_between_talk_sec=180,
+    head_target_max_sec=6 * 60,
+    tail_target_max_sec=8 * 60,
+)
+
+
 def allocate_next_revision(db_path: Path, service_date: str) -> str:
     """Allocate the next sequential revision identifier (r001 -> r002 -> ...) for a service_date."""
     init_db(db_path)
