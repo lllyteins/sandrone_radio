@@ -92,6 +92,7 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 def _strip_html(text: str) -> str:
     s = _HTML_TAG_RE.sub("", html.unescape(text or ""))
+    s = s.replace("|", "：").replace("\r", " ").replace("\n", " ")
     return re.sub(r"\s+", " ", s).strip()
 
 

@@ -513,7 +513,7 @@ def deepseek_http_call(
         "stream": False,
         "thinking": {"type": "disabled"},
         "response_format": {"type": "json_object"},
-        "max_tokens": min(4096, 420 * max(1, len(user_payload.get("slots", [])))),
+        "max_tokens": min(4096, 900 * max(1, len(user_payload.get("slots", [])))),
     }
 
     url = f"{cfg.base_url}/chat/completions"
@@ -1908,7 +1908,7 @@ def generate_scripts_for_day_plan(
                 "generationConfig": {
                     "thinking": "disabled",
                     "response_format": "json_object",
-                    "max_tokens_per_slot": 420,
+                    "max_tokens_per_slot": 900,
                 },
                 "planInputHash": plan["input_hash"],
                 "editorialSheetHash": editorial_sheet_hash,
