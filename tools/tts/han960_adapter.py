@@ -182,14 +182,15 @@ def plan_han960_clauses(
     *,
     lang_override: str | None = None,
     max_tokens: int = 85,
+    whole_paragraph: bool = False,
 ) -> list[dict[str, str]]:
     """
-    F2 #5: Plan Han960 synthesis clauses for a single plan_line:
+    F2 #5 + v5.1 Whole-Paragraph Mode: Plan Han960 synthesis clauses for a single plan_line:
     - Validates forbidden special tokens (<|, \\ufffd, non-printable).
-    - Preserves original foreign titles cleanly at semantic quote boundaries without
-      forcing an entire Chinese sentence into English because of one Latin token.
-    - Splits > max_tokens clauses cleanly at semantic punctuation boundaries (never truncating).
-    - Returns ordered list of {subId, lang, text} compatible with tools/tts/han960/job.py.
+    - When whole_paragraph=True: keeps the entire paragraph as ONE single continuous utterance
+      (up to max(max_tokens, 240) tokens, no quote splitting) to prevent prosody/timbre jumps!
+    - When whole_paragraph=False (legacy default): preserves foreign titles at quote boundaries
+      and splits > max_tokens clauses at natural punctuation boundaries.
     """
     s = tts_text.strip()
     _require(bool(s), f"empty tts_text for {line_id}")
@@ -197,6 +198,13 @@ def plan_han960_clauses(
 
     safe_prefix = re.sub(r"[^a-zA-Z0-9_.:-]", "_", line_id)[:72]
     _require(bool(safe_prefix), f"invalid line_id {line_id}")
+
+    if whole_paragraph:
+        lang = lang_override or detect_clause_lang(s)
+        _require(lang in han_job.LANG, f"unsupported lang {lang}")
+        eff_max = max(max_tokens, 240)
+        pieces = _split_long_clause(s, max_tokens=eff_max)
+        return [{"subId": f"{safe_prefix}.p{i}", "lang": lang, "text": piece} for i, piece in enumerate(pieces, start=1)]
 
     raw_segments: list[tuple[str, str]] = []
     if lang_override:
@@ -392,6 +400,7 @@ def stage_han960_run(
     reading_version: str = "v1",
     replace_run: str | None = None,
     seed: int = 713,
+    whole_paragraph: bool | None = None,
 ) -> Path | None:
     """
     F2 #2/#4/#6: Merge ALL missing lines for (service_date, revision) into ONE Han960 run:
@@ -439,13 +448,16 @@ def stage_han960_run(
         unique_jsonl_rows: list[dict[str, str]] = []
         dedup_idx = 0
 
+        use_whole_para = bool(profile.get("wholeParagraph", False)) if whole_paragraph is None else bool(whole_paragraph)
         for ln in lines:
             lid = str(ln["line_id"])
             text = str(ln["tts_text"]).strip()
             expected_sh = _sha_bytes(text.encode("utf-8"))[:24]
             _require(ln["script_hash"] == expected_sh, f"stale script_hash on {lid}")
 
-            clauses = plan_han960_clauses(lid, text, lang_override=overrides.get(lid))
+            clauses = plan_han960_clauses(
+                lid, text, lang_override=overrides.get(lid), whole_paragraph=use_whole_para
+            )
             ckey = compute_han960_line_cache_key(
                 script_hash=expected_sh,
                 clauses=clauses,

@@ -11,9 +11,9 @@ def original_ids(tok, rows):
     result = []
     for r in rows:
         ids = tok.encode(r["text"], add_special_tokens=False)
-        require(1<=len(ids)<=85 and not set(ids).intersection(tok.all_special_ids)
+        require(1<=len(ids)<=245 and not set(ids).intersection(tok.all_special_ids)
                 and tok.decode(ids, clean_up_tokenization_spaces=False)==r["text"],
-                f"split or correct line {r['id']} (1..85 exact BPE tokens)")
+                f"split or correct line {r['id']} (1..245 exact BPE tokens)")
         result.append(ids)
     return result
 
@@ -103,18 +103,31 @@ def main():
     width, shrink = (cfg["confirmation"][k] for k in ("batch","shrink"))
     bs, budget = cfg["chosen_decode"]
     require((width, shrink, bs, budget)==(64,16,4,1000), "wrong T4 profile")
-    slot = Slot(e,width)
-    slot.capture([width,shrink])
+    max_tok = max(len(r["mapped"]) for r in rows)
+    if max_tok > 85:
+        # Whole-paragraph continuous synthesis mode: keeps KV VRAM < 2 GiB on T4 while
+        # supporting up to 245 BPE tokens (~300 chars) and 768 acoustic frames (~61.4s).
+        eff_width = min(16, max(1, len(rows)))
+        eff_shrink = min(8, eff_width)
+        eff_prefix = max(96, max_tok + 16)
+        eff_limit = 768
+        slot = Slot(e, eff_width, limit=eff_limit, prefix=eff_prefix)
+        slot.capture([eff_width, eff_shrink])
+    else:
+        eff_width, eff_shrink = width, shrink
+        slot = Slot(e, eff_width)
+        slot.capture([eff_width, eff_shrink])
     order = sorted(range(len(rows)),key=lambda i:len(rows[i]["mapped"]))
     ready = sync()
     codes = []
-    for start in range(0,len(rows),width):
-        chunk = [rows[i] for i in order[start:start+width]]
-        out,_ = slot.generate(chunk,[seed(r["text"]) for r in chunk],shrink)
+    for start in range(0,len(rows),eff_width):
+        chunk = [rows[i] for i in order[start:start+eff_width]]
+        out,_ = slot.generate(chunk,[seed(r["text"]) for r in chunk],eff_shrink)
         codes.extend(out)
     ar = sync()
     del slot
-    waves,_ = decode(e,codes,bs,budget)
+    eff_budget = max(budget, max(len(c) for c in codes))
+    waves,_ = decode(e,codes,bs,eff_budget)
     decoded = sync()
     dest = Path("output")
     dest.mkdir()
